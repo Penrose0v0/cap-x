@@ -244,13 +244,18 @@ sweep_run_task_worker() {
 
 # sweep_launch_workers <model-or-"per-task">
 # One background worker per task. With "per-task" the model is "heuristic/<task>" (the
-# static-solver stub routes on it); otherwise every worker uses the given model string.
+# static-solver stub routes on it), or "heuristic/<task>_${SWEEP_SOLVER_SUFFIX}" when the
+# caller set a solver suffix; otherwise every worker uses the given model string.
 sweep_launch_workers() {
     local model_spec="$1"
     WORKER_PIDS=()
     local i model
     for i in "${!TASK_CONFIGS[@]}"; do
-        if [ "$model_spec" = "per-task" ]; then model="heuristic/${TASK_NAMES[$i]}"; else model="$model_spec"; fi
+        if [ "$model_spec" = "per-task" ]; then
+            model="heuristic/${TASK_NAMES[$i]}${SWEEP_SOLVER_SUFFIX:+_$SWEEP_SOLVER_SUFFIX}"
+        else
+            model="$model_spec"
+        fi
         sweep_run_task_worker "${TASK_CONFIGS[$i]}" "${TASK_NAMES[$i]}" "$model" &
         WORKER_PIDS+=("$!")
     done

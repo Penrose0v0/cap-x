@@ -5,7 +5,7 @@
 # vision/planning services, per-variant yaml patching, run_batch) is scripts/sweep_lib.sh,
 # shared with run_claude_code_sweep_parallel.sh.
 #
-# Usage: bash scripts/run_heuristic_sweep_parallel.sh [SHARED_SERVICES_GPU] [TOTAL_TRIALS] [STUB_PORT] [TASKS] [OUTPUT_PREFIX] [VARIANT_SET]
+# Usage: bash scripts/run_heuristic_sweep_parallel.sh [SHARED_SERVICES_GPU] [TOTAL_TRIALS] [STUB_PORT] [TASKS] [OUTPUT_PREFIX] [VARIANT_SET] [SOLVER_SUFFIX]
 #   SHARED_SERVICES_GPU  GPU for the shared SAM3/SAM2/GraspNet/PyRoki/OWL-ViT and the render workers (default: 0)
 #   TOTAL_TRIALS         Trials per (task, variant) (default: 10). May also be a path to a
 #                         TSV of "<task> <variant> <n>" lines: then exactly the listed cells
@@ -18,6 +18,9 @@
 #                         prefix per run: run_batch numbers trials from trial_01 every time.
 #   VARIANT_SET           singles (default), pairwise, combined, or hard_vs_base
 #                         (baseline + each task's difficulty preset).
+#   SOLVER_SUFFIX         Empty (default) runs heuristics/<task>/solver_s3.py; "hard" runs
+#                         heuristics/<task>/solver_s3_hard.py (the solver written for the
+#                         task's level-up preset), i.e. model "heuristic/<task>_hard".
 set -e
 cd "$(git rev-parse --show-toplevel)"
 source scripts/sweep_lib.sh
@@ -28,6 +31,7 @@ STUB_PORT=${3:-8118}
 TASKS_FILTER=${4:-all}
 OUTPUT_PREFIX=${5:-heuristic}
 VARIANT_SET=${6:-singles}
+SWEEP_SOLVER_SUFFIX=${7:-}
 
 SWEEP_LOG_PREFIX="heur_sweep"
 SWEEP_SERVER_URL="http://127.0.0.1:${STUB_PORT}/chat/completions"
@@ -36,9 +40,10 @@ SWEEP_APIS_OVERRIDE="S3"
 
 sweep_resolve_variant_set "$VARIANT_SET"
 sweep_resolve_tasks "$TASKS_FILTER"
+solver_file="solver_s3${SWEEP_SOLVER_SUFFIX:+_$SWEEP_SOLVER_SUFFIX}.py"
 for t in "${TASK_NAMES[@]}"; do
-    if [ ! -f "heuristics/${t}/solver_s3.py" ]; then
-        echo "ERROR: heuristics/${t}/solver_s3.py not found -- can't run task '$t'"
+    if [ ! -f "heuristics/${t}/${solver_file}" ]; then
+        echo "ERROR: heuristics/${t}/${solver_file} not found -- can't run task '$t'"
         exit 1
     fi
 done

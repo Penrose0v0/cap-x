@@ -130,4 +130,5 @@ def main() -> None:
     record("raster_complete", total_moves=total)
 
 
-main()
+if __name__ == "__main__":
+    main()

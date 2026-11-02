@@ -84,15 +84,18 @@ def _colour_dominance(rgb_pixels: np.ndarray, colour: str) -> float:
         values = green - np.maximum(red, blue)
     elif colour == "red":
         values = red - np.maximum(green, blue)
+    elif colour == "blue":
+        values = blue - np.maximum(red, green)
     else:
         values = np.zeros(len(pixels), dtype=np.float64)
     return float(np.median(values) / 255.0)
 
 
 def colour_component_detections(rgb: np.ndarray, colour: str) -> list[dict[str, Any]]:
-    """Segment task-known red/green cubes without a learned detector.
+    """Segment task-known red/green (and, under stack_3_cubes, blue) cubes without a
+    learned detector.
 
-    Robosuite renders the two cubes with fixed saturated material colours.  A
+    Robosuite renders the cubes with fixed saturated material colours.  A
     channel-dominance threshold followed by connected components is therefore
     a deterministic S3 BBox/mask estimator and needs no gated model weights.
     """
@@ -105,6 +108,9 @@ def colour_component_detections(rgb: np.ndarray, colour: str) -> list[dict[str, 
     elif colour == "red":
         target = red
         dominance = red - np.maximum(green, blue)
+    elif colour == "blue":
+        target = blue
+        dominance = blue - np.maximum(red, green)
     else:
         raise ValueError(f"Unsupported cube colour: {colour}")
 
@@ -248,7 +254,8 @@ def save_detection_overlay(
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
 
     image = np.asarray(rgb, dtype=np.uint8).copy()
-    tint = np.array([255, 60, 60] if colour == "red" else [40, 255, 80], dtype=np.float64)
+    tints = {"red": [255, 60, 60], "green": [40, 255, 80], "blue": [70, 110, 255]}
+    tint = np.array(tints.get(colour, [255, 255, 255]), dtype=np.float64)
     mask_bool = np.asarray(mask, dtype=bool)
     image[mask_bool] = np.clip(0.55 * image[mask_bool] + 0.45 * tint, 0, 255).astype(np.uint8)
     canvas = Image.fromarray(image)

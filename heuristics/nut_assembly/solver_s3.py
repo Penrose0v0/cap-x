@@ -18,7 +18,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -67,6 +67,38 @@ PREINSERT_CLEARANCE_M = 0.055
 ENGAGE_CLEARANCE_M = 0.010
 INSERT_DEPTH_M = 0.020
 RETRACT_DISTANCE_M = 0.100
+
+
+class NutSpec(NamedTuple):
+    """Task-known geometry of one nut/peg pair: where the nut and its peg spawn (base-frame
+    ROIs) and the nut's handle layout. The square pair is the base task's; solver_s3_hard.py
+    adds the round pair for the both_nuts preset."""
+
+    name: str
+    source_x_range: tuple[float, float]
+    source_y_range: tuple[float, float]
+    peg_x_range: tuple[float, float]
+    peg_y_range: tuple[float, float]
+    handle_center_offset: float  # hole centre -> handle centre along the nut's +X
+    handle_x_range: tuple[float, float]  # handle pixels, along +X from the hole centre
+    handle_half_width: float
+    obb_center_offset: float  # silhouette (OBB) centre -> hole centre, against +X
+    artifact_prefix: str = ""
+
+
+SQUARE_NUT = NutSpec(
+    name="square",
+    source_x_range=SOURCE_X_RANGE_M,
+    source_y_range=SOURCE_Y_RANGE_M,
+    peg_x_range=PEG_X_RANGE_M,
+    peg_y_range=PEG_Y_RANGE_M,
+    handle_center_offset=NUT_HANDLE_CENTER_OFFSET_M,
+    handle_x_range=NUT_HANDLE_X_RANGE_M,
+    handle_half_width=NUT_HANDLE_HALF_WIDTH_M,
+    # The square silhouette spans -0.04375..+0.07925 along +X: its centre is 17.75 mm
+    # toward the handle from the hole centre.
+    obb_center_offset=0.01775,
+)
 
 _artifact_dir_value = os.environ.get("CAPX_HEURISTIC_ARTIFACT_DIR")
 ARTIFACT_DIR = Path(_artifact_dir_value) if _artifact_dir_value else None
@@ -217,17 +249,17 @@ def _task_obb(points: np.ndarray) -> dict[str, np.ndarray]:
 
 
 def detect_nut(
-    points_base: np.ndarray, valid: np.ndarray, table_height: float
+    points_base: np.ndarray, valid: np.ndarray, table_height: float, spec: NutSpec = SQUARE_NUT
 ) -> dict[str, Any]:
     x = points_base[:, :, 0]
     y = points_base[:, :, 1]
     z = points_base[:, :, 2]
     raw_mask = (
         valid
-        & (x > SOURCE_X_RANGE_M[0])
-        & (x < SOURCE_X_RANGE_M[1])
-        & (y > SOURCE_Y_RANGE_M[0])
-        & (y < SOURCE_Y_RANGE_M[1])
+        & (x > spec.source_x_range[0])
+        & (x < spec.source_x_range[1])
+        & (y > spec.source_y_range[0])
+        & (y < spec.source_y_range[1])
         & (z > table_height + 0.004)
         & (z < table_height + 0.055)
     )
@@ -241,11 +273,11 @@ def detect_nut(
         center_xy, hole_mask = find_hole_center(mask, points_base)
     except RuntimeError as exc:
         # A partial rasterized ring can occasionally leave the hole open.  The
-        # task-known overall silhouette center is 17.75 mm toward the handle
-        # from the actual hole center, so an OBB-based fallback is available.
+        # task-known overall silhouette center is a known distance toward the
+        # handle from the actual hole center, so an OBB-based fallback is available.
         provisional_center = obb["center"][:2]
         provisional_axis = estimate_handle_axis(nut_points[:, :2], provisional_center)
-        center_xy = provisional_center - 0.01775 * provisional_axis
+        center_xy = provisional_center - spec.obb_center_offset * provisional_axis
         hole_mask = np.zeros(mask.shape, dtype=bool)
         center_method = f"obb_fallback:{exc}"
 
@@ -256,9 +288,9 @@ def detect_nut(
     handle_v = delta[:, :, 0] * perpendicular_axis[0] + delta[:, :, 1] * perpendicular_axis[1]
     handle_mask = (
         mask
-        & (handle_u > NUT_HANDLE_X_RANGE_M[0])
-        & (handle_u < NUT_HANDLE_X_RANGE_M[1])
-        & (np.abs(handle_v) < NUT_HANDLE_HALF_WIDTH_M)
+        & (handle_u > spec.handle_x_range[0])
+        & (handle_u < spec.handle_x_range[1])
+        & (np.abs(handle_v) < spec.handle_half_width)
     )
     if int(handle_mask.sum()) >= MIN_HANDLE_PIXELS:
         eroded = ndimage.binary_erosion(handle_mask, structure=np.ones((3, 3), dtype=bool))
@@ -273,7 +305,7 @@ def detect_nut(
         dtype=np.float64,
     )
     handle_center = center.copy()
-    handle_center[:2] += NUT_HANDLE_CENTER_OFFSET_M * handle_axis
+    handle_center[:2] += spec.handle_center_offset * handle_axis
     return {
         "mask": mask,
         "handle_mask": handle_mask,
@@ -289,17 +321,19 @@ def detect_nut(
 
 
 def detect_square_peg(
-    points_base: np.ndarray, valid: np.ndarray, table_height: float
+    points_base: np.ndarray, valid: np.ndarray, table_height: float, spec: NutSpec = SQUARE_NUT
 ) -> dict[str, Any]:
+    """The peg in ``spec``'s ROI (the round peg too: its snapped yaw is just one of the
+    equally valid insertion yaws)."""
     x = points_base[:, :, 0]
     y = points_base[:, :, 1]
     z = points_base[:, :, 2]
     raw_mask = (
         valid
-        & (x > PEG_X_RANGE_M[0])
-        & (x < PEG_X_RANGE_M[1])
-        & (y > PEG_Y_RANGE_M[0])
-        & (y < PEG_Y_RANGE_M[1])
+        & (x > spec.peg_x_range[0])
+        & (x < spec.peg_x_range[1])
+        & (y > spec.peg_y_range[0])
+        & (y < spec.peg_y_range[1])
         & (z > table_height + 0.080)
         & (z < table_height + 0.205)
     )
@@ -379,6 +413,7 @@ def save_initial_overlay(
     nut: dict[str, Any],
     peg: dict[str, Any],
     table_height: float,
+    artifact_prefix: str = "",
 ) -> None:
     if ARTIFACT_DIR is None:
         return
@@ -433,10 +468,10 @@ def save_initial_overlay(
     )
     draw.rectangle((4, 4, min(canvas.width - 4, 720), 46), fill=(0, 0, 0))
     draw.text((8, 7), label, fill="white")
-    canvas.save(ARTIFACT_DIR / "initial_perception.png")
+    canvas.save(ARTIFACT_DIR / f"{artifact_prefix}initial_perception.png")
 
 
-def perceive_initial_scene() -> dict[str, Any]:
+def perceive_initial_scene(spec: NutSpec = SQUARE_NUT) -> dict[str, Any]:
     observation = get_observation()
     camera = observation[CAMERA_NAME]
     rgb = np.asarray(camera["images"]["rgb"], dtype=np.uint8)
@@ -445,11 +480,12 @@ def perceive_initial_scene() -> dict[str, Any]:
         depth, camera["intrinsics"], camera["pose_mat"]
     )
     table_height = estimate_table_height(points_base, valid)
-    nut = detect_nut(points_base, valid, table_height)
-    peg = detect_square_peg(points_base, valid, table_height)
+    nut = detect_nut(points_base, valid, table_height, spec)
+    peg = detect_square_peg(points_base, valid, table_height, spec)
     record(
         "perception",
         phase="initial",
+        nut=spec.name,
         detector="task_roi_rgbd",
         table_height=table_height,
         nut_center=nut["center"],
@@ -467,8 +503,9 @@ def perceive_initial_scene() -> dict[str, Any]:
         peg_measured_yaw=peg["measured_yaw"],
         peg_snapped_yaw=peg["snapped_yaw"],
     )
-    save_initial_overlay(rgb, camera, nut, peg, table_height)
+    save_initial_overlay(rgb, camera, nut, peg, table_height, spec.artifact_prefix)
     return {
+        "spec": spec,
         "observation": observation,
         "camera": camera,
         "rgb": rgb,
@@ -683,13 +720,14 @@ def save_grasp_overlay(scene: dict[str, Any], grasp: dict[str, Any]) -> None:
     )
     draw.rectangle((4, 4, min(canvas.width - 4, 730), 46), fill=(0, 0, 0))
     draw.text((8, 7), label, fill="white")
-    canvas.save(ARTIFACT_DIR / "grasp_selection.png")
+    canvas.save(ARTIFACT_DIR / f"{scene.get('spec', SQUARE_NUT).artifact_prefix}grasp_selection.png")
 
 
 def choose_target_handle_axis(
     peg_axis: np.ndarray,
     peg_center: np.ndarray,
     source_handle_axis: np.ndarray | None = None,
+    handle_offset: float = NUT_HANDLE_CENTER_OFFSET_M,
 ) -> np.ndarray:
     """Choose a reachable square-symmetric yaw with little in-gripper rotation.
 
@@ -710,7 +748,7 @@ def choose_target_handle_axis(
         source /= np.linalg.norm(source)
 
     def cost(candidate: np.ndarray) -> float:
-        handle_xy = peg_xy + NUT_HANDLE_CENTER_OFFSET_M * candidate
+        handle_xy = peg_xy + handle_offset * candidate
         # +X places the TCP close to the Franka's fully-extended boundary.
         # Keep the prior conservative bound and use either +/-Y when that yaw
         # is closer than the comfortably reachable -X alternative.
@@ -791,7 +829,8 @@ def save_trajectory_schematic(
     draw.line([nut_px, handle_px], fill=(230, 120, 0), width=5)
     draw.ellipse((grasp_px[0] - 6, grasp_px[1] - 6, grasp_px[0] + 6, grasp_px[1] + 6), fill=(210, 35, 35))
     draw.rectangle((peg_px[0] - 11, peg_px[1] - 11, peg_px[0] + 11, peg_px[1] + 11), outline=(160, 0, 160), width=4)
-    target_handle_px = pixel(peg["center"][:2] + NUT_HANDLE_CENTER_OFFSET_M * target_axis)
+    spec = scene.get("spec", SQUARE_NUT)
+    target_handle_px = pixel(peg["center"][:2] + spec.handle_center_offset * target_axis)
     draw.line([peg_px, target_handle_px], fill=(0, 145, 50), width=5)
     draw.line([grasp_px, target_handle_px], fill=(40, 80, 220), width=3)
     draw.polygon(
@@ -819,7 +858,7 @@ def save_trajectory_schematic(
         )
         y_text += 18
     draw.text((70, height - 40), "blue=transfer  green=handle direction  red=selected grasp", fill=(20, 20, 20))
-    canvas.save(ARTIFACT_DIR / "trajectory_schematic.png")
+    canvas.save(ARTIFACT_DIR / f"{spec.artifact_prefix}trajectory_schematic.png")
 
 
 def save_final_overlay(
@@ -830,6 +869,8 @@ def save_final_overlay(
     table_height: float,
     peg_center: np.ndarray,
     target_axis: np.ndarray,
+    handle_offset: float = NUT_HANDLE_CENTER_OFFSET_M,
+    artifact_prefix: str = "",
 ) -> dict[str, Any]:
     peg_xy = np.asarray(peg_center, dtype=np.float64)[:2]
     delta = points_base[:, :, :2] - peg_xy
@@ -841,7 +882,7 @@ def save_final_overlay(
         & (z > table_height + 0.004)
         & (z < table_height + 0.045)
     )
-    expected_handle_xy = peg_xy + NUT_HANDLE_CENTER_OFFSET_M * target_axis
+    expected_handle_xy = peg_xy + handle_offset * target_axis
     handle_delta = points_base[:, :, :2] - expected_handle_xy
     handle_support = low_nut_mask & (np.linalg.norm(handle_delta, axis=2) < 0.030)
     support_points = points_base[handle_support]
@@ -889,7 +930,7 @@ def save_final_overlay(
         )
         draw.rectangle((4, 4, min(canvas.width - 4, 690), 46), fill=(0, 0, 0))
         draw.text((8, 7), label, fill="white")
-        canvas.save(ARTIFACT_DIR / "final_verification.png")
+        canvas.save(ARTIFACT_DIR / f"{artifact_prefix}final_verification.png")
     return {
         "low_nut_pixels": int(low_nut_mask.sum()),
         "handle_support_pixels": int(len(support_points)),
@@ -899,18 +940,16 @@ def save_final_overlay(
     }
 
 
-def main() -> None:
-    global RESULT
-
-    np.random.seed(0)
+def insert_nut(spec: NutSpec = SQUARE_NUT) -> dict[str, Any]:
+    """Perceive ``spec``'s nut and peg, then grasp the handle and insert the nut on the peg.
+    Returns the result summary main() stores in RESULT."""
     record(
-        "pipeline_start",
-        mode="S3",
-        llm_calls=0,
+        "insertion_start",
+        nut=spec.name,
         segmentation="task_known_rgbd_roi",
-        nut_handle_offset_m=NUT_HANDLE_CENTER_OFFSET_M,
+        nut_handle_offset_m=spec.handle_center_offset,
     )
-    scene = perceive_initial_scene()
+    scene = perceive_initial_scene(spec)
     grasp = plan_handle_grasp(scene)
     save_grasp_overlay(scene, grasp)
     nut_to_grasp = compute_nut_to_grasp_transform(scene["nut"], grasp)
@@ -918,6 +957,7 @@ def main() -> None:
         scene["peg"]["axis"],
         scene["peg"]["center"],
         scene["nut"]["handle_axis"],
+        handle_offset=spec.handle_center_offset,
     )
     peg_top_z = float(scene["peg"]["top_z"])
     target_yaw_change = math.acos(
@@ -959,17 +999,13 @@ def main() -> None:
     save_trajectory_schematic(scene, grasp, target_axis, target_centers)
 
     if os.environ.get("CAPX_HEURISTIC_PERCEPTION_ONLY", "0") == "1":
-        RESULT = _jsonable(
-            {
-                "mode": "S3_perception_only",
-                "llm_calls": 0,
-                "nut_center": scene["nut"]["center"],
-                "peg_top_center": scene["peg"]["center"],
-                "grasp_source": grasp["source"],
-            }
-        )
-        record("pipeline_complete", result=RESULT)
-        return
+        return {
+            "mode": "S3_perception_only",
+            "llm_calls": 0,
+            "nut_center": scene["nut"]["center"],
+            "peg_top_center": scene["peg"]["center"],
+            "grasp_source": grasp["source"],
+        }
 
     open_gripper()
     grasp_pose = pose_matrix(grasp["position"], grasp["rotation"])
@@ -1016,25 +1052,33 @@ def main() -> None:
             scene["table_height"],
             scene["peg"]["center"],
             target_axis,
+            handle_offset=spec.handle_center_offset,
+            artifact_prefix=spec.artifact_prefix,
         )
-        record("final_diagnostics", **diagnostics)
+        record("final_diagnostics", nut=spec.name, **diagnostics)
     except Exception as exc:
         diagnostics = {"verification_error": repr(exc)}
-        record("verification_warning", error=repr(exc))
+        record("verification_warning", nut=spec.name, error=repr(exc))
 
-    RESULT = _jsonable(
-        {
-            "mode": "S3",
-            "llm_calls": 0,
-            "segmentation": "task_known_rgbd_roi",
-            "grasp_source": grasp["source"],
-            "nut_center_initial": scene["nut"]["center"],
-            "peg_top_center": scene["peg"]["center"],
-            "target_handle_axis": target_axis,
-            "nut_to_grasp": nut_to_grasp,
-            **diagnostics,
-        }
-    )
+    return {
+        "mode": "S3",
+        "llm_calls": 0,
+        "segmentation": "task_known_rgbd_roi",
+        "grasp_source": grasp["source"],
+        "nut_center_initial": scene["nut"]["center"],
+        "peg_top_center": scene["peg"]["center"],
+        "target_handle_axis": target_axis,
+        "nut_to_grasp": nut_to_grasp,
+        **diagnostics,
+    }
+
+
+def main() -> None:
+    global RESULT
+
+    np.random.seed(0)
+    record("pipeline_start", mode="S3", llm_calls=0, nuts=[SQUARE_NUT.name])
+    RESULT = _jsonable(insert_nut(SQUARE_NUT))
     record("pipeline_complete", result=RESULT)
 
 

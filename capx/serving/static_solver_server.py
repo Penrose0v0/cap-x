@@ -8,7 +8,10 @@ to ``_exec_user_code`` as if a model had written it.
 
 Task dispatch is by ``request.model``: convention is ``heuristic/<task_short>``
 (e.g. ``heuristic/cube_restack``), so callers just set ``MODEL`` per worker.
-No auth, no state -- one file per task on disk is the whole "policy".
+``heuristic/<task_short>_<suffix>`` serves the task's alternative solver
+``heuristics/<task_short>/solver_s3_<suffix>.py`` (e.g. ``heuristic/cube_stack_hard`` ->
+``heuristics/cube_stack/solver_s3_hard.py``, the solver written for the task's level-up
+preset). No auth, no state -- the files on disk are the whole "policy".
 """
 
 from __future__ import annotations
@@ -72,31 +75,53 @@ def _resolve_solver_path(model: str, model_prefix: str, solver_root: Path) -> Pa
             status_code=400,
             detail=f"model must start with '{model_prefix}', got '{model}'",
         )
-    task = model[len(model_prefix):]
-    path = solver_root / task / "solver_s3.py"
-    if not path.exists():
-        raise HTTPException(
-            status_code=404,
-            detail=f"no solver at {path} for task '{task}'",
-        )
-    return path
+    name = model[len(model_prefix):]
+    candidates = [solver_root / name / "solver_s3.py"]
+    if "_" in name:
+        # "<task>_<suffix>" -> heuristics/<task>/solver_s3_<suffix>.py (see module docstring).
+        task, suffix = name.rsplit("_", 1)
+        candidates.append(solver_root / task / f"solver_s3_{suffix}.py")
+    for path in candidates:
+        if path.exists():
+            return path
+    raise HTTPException(
+        status_code=404,
+        detail=f"no solver for '{name}': tried {', '.join(str(p) for p in candidates)}",
+    )
 
 
-_COMMON_IMPORT = re.compile(r"^from heuristics\.common import \*.*$", re.M)
+_STAR_IMPORT = re.compile(r"^from (heuristics(?:\.\w+)*) import \*.*$", re.M)
+_MAIN_GUARD = re.compile(r"^if __name__ == [\"']__main__[\"']:\n(?:[ \t]+.*\n?|\n)*", re.M)
+
+
+def _inline_module(module: str, solver_root: Path, seen: set[str]) -> str:
+    """Source of ``heuristics.<...>`` with its own star-imports inlined in turn. Each module
+    is inlined once (a later import of the same module becomes a comment), its
+    ``from __future__`` lines are dropped (they would no longer be at the top of the file),
+    and its ``if __name__ == "__main__":`` block is removed so only the outermost file's
+    runs."""
+    if module in seen:
+        return f"# ({module} already inlined above)"
+    seen.add(module)
+    rel = Path(*module.split(".")[1:])
+    path = solver_root / rel.with_suffix(".py")
+    body = path.read_text(encoding="utf-8")
+    body = "\n".join(line for line in body.splitlines() if not line.startswith("from __future__"))
+    body = _MAIN_GUARD.sub("", body)
+    body = _STAR_IMPORT.sub(lambda m: _inline_module(m.group(1), solver_root, seen), body)
+    return f"# --- heuristics/{rel}.py (inlined) ---\n{body}\n# --- end {rel} ---"
 
 
 def load_solver_source(solver_path: Path, solver_root: Path) -> str:
-    """The solver file with ``from heuristics.common import *`` replaced by the helpers'
-    source, so the sandbox receives one self-contained block (the sandbox has no
-    ``heuristics`` package on its path, and a served policy should read as a single
-    submission). Any ``from __future__`` line in common.py is dropped: it would no longer
-    be at the top of the file."""
+    """The solver file with every ``from heuristics.<module> import *`` replaced by that
+    module's source (recursively), so the sandbox receives one self-contained block: the
+    sandbox has no ``heuristics`` package on its path, and a served policy should read as a
+    single submission. ``heuristics.common`` is the shared-helpers case; a level-up solver
+    (``solver_s3_hard.py``) imports its task's ``solver_s3`` the same way and overrides or
+    reuses its functions."""
     source = solver_path.read_text(encoding="utf-8")
-    if not _COMMON_IMPORT.search(source):
-        return source
-    common = (solver_root / "common.py").read_text(encoding="utf-8")
-    common = "\n".join(line for line in common.splitlines() if not line.startswith("from __future__"))
-    return _COMMON_IMPORT.sub(lambda _: "# --- heuristics/common.py (inlined) ---\n" + common + "\n# --- end common ---", source, count=1)
+    seen: set[str] = set()
+    return _STAR_IMPORT.sub(lambda m: _inline_module(m.group(1), solver_root, seen), source)
 
 
 def create_app(solver_root: Path, model_prefix: str) -> FastAPI:
