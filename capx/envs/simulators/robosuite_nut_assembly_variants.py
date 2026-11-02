@@ -243,7 +243,9 @@ class NutAssemblyVariants(VariantMixin, NutAssemblySquare):
 
     def _check_success(self) -> bool:
         success = super()._check_success()
-        if self.variation_config.get("distractor_classes"):
+        # both_nuts scores every nut (single_object_mode=0 has no nut_id); the distractor
+        # restriction below only applies when exactly one nut is the target.
+        if self.variation_config.get("distractor_classes") and not self.variation_config.get("both_nuts"):
             # Base _check_success (single_object_mode > 0) returns True if ANY nut in self.nuts
             # is on its peg -- normally safe because the non-active nut is cleared out to
             # (10, 10, 10) by _reset_internal. Since distractor nuts are deliberately left in the
