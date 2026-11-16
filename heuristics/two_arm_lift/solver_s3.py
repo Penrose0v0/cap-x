@@ -194,4 +194,5 @@ def main() -> None:
     record("lift_complete", lift_m=LIFT_HEIGHT_M)
 
 
-main()
+if __name__ == "__main__":
+    main()

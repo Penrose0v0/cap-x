@@ -111,6 +111,25 @@ def component_detections(
     return detections
 
 
+# Franka Panda joint limits (rad). The IK service warm-starts from its previous answer and
+# can settle on a wrist-flipped branch pinned against the q5/q6 limits (q5 ~ +-2.75,
+# q6 ~ 3.61) whose hand is centimetres off the target and tilted ~40 deg; solvers that have
+# an equivalent pose available (symmetric gripper, symmetric part) use this to reject it.
+FRANKA_JOINT_LOWER_RAD = np.array([-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973])
+FRANKA_JOINT_UPPER_RAD = np.array([2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, 2.8973])
+WRIST_FLIP_Q5_RAD = 2.4
+WRIST_FLIP_Q6_RAD = 3.3
+
+
+def franka_ik_margin(joints: np.ndarray) -> float:
+    """Smallest distance of a 7-joint solution to a joint limit; -1 for the wrist-flipped branch."""
+    joints = np.asarray(joints, dtype=np.float64).reshape(7)
+    margin = float(np.minimum(joints - FRANKA_JOINT_LOWER_RAD, FRANKA_JOINT_UPPER_RAD - joints).min())
+    if joints[5] > WRIST_FLIP_Q6_RAD or abs(joints[4]) > WRIST_FLIP_Q5_RAD:
+        margin = min(margin, -1.0)
+    return margin
+
+
 # Names the solvers used before these helpers were shared.
 _jsonable = _plain = to_jsonable
 _depth_2d = depth_2d

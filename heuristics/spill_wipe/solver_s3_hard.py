@@ -9,11 +9,11 @@ before it wipes:
 
 1. Dirt = dark pixels on the table plane in the robot0_robotview RGB-D frame (the dirt
    texture is ~4x darker than the table; depth puts a pixel on the table plane).
-2. Raster only the strips (along x, 0.05 m apart; the pad sweeps a 0.12 m swath) that
-   contain dirt, each over its own x-extent.
+2. Raster only the strips (along x, 0.09 m apart; the pad, kept flat, sweeps a 0.12 m
+   swath) that contain dirt, each over its own x-extent.
 3. The camera only sees |y| < ~0.27 m of the table. Where dirt reaches the visible edge,
-   the cluster probably continues off-screen, so that side's two outer strips are swept
-   over the full marker x-range, blind.
+   the cluster probably continues off-screen, so that side's outer strip is swept over
+   the full marker x-range, blind.
 4. Wiped markers turn invisible: look again from a pose that doesn't hide the table and
    mop up what's left, while moves remain.
 """
@@ -36,10 +36,16 @@ TABLE_WINDOW_HIGH_XY = np.array([0.71, 0.40], dtype=np.float64)
 MARKER_X_RANGE_M = (0.25, 0.67)
 # robot0_robotview's footprint on the table ends near |y| = 0.27 m; dirt seen beyond
 # VISIBLE_EDGE_Y_M means the cluster probably continues off-screen on that side.
-VISIBLE_EDGE_Y_M = 0.23
-BLIND_STRIP_YS_M = (0.295, 0.345)
+VISIBLE_EDGE_Y_M = 0.19  # dirt this far out (the view narrows toward the far corners) may continue off-screen
+BLIND_STRIP_YS_M = (0.305,)  # one pass covers |y| 0.244..0.366: the whole off-screen band
 PAD_HALF_SWATH_M = 0.06  # the pad's 0.12 m side lies along base y
-STRIP_SPACING_M = 0.05
+# The pad's underside is ~0.02 m below the TCP: commanded 0.016 m above the table it rests flat
+# (measured tilt < 3 deg) and every marker under it is wiped in one pass; the base solver's
+# 0.006 m presses it 0.014 m into the table, tilting it 10-20 deg so one lifted edge misses
+# markers and the pad is dragged 1-2 cm off its commanded x.
+WIPE_HOVER_HARD_M = 0.016
+STRIP_SPACING_M = 0.09  # every cell within 0.045 m of a strip centre, inside the flat pad's swath
+WAYPOINT_STEP_HARD_M = 0.045  # a flat pad wipes everything under it at this step (0.08 does not)
 X_MARGIN_M = 0.03
 DARK_FRACTION = 0.5  # dirt pixel: luminance below this fraction of the table's median
 CELL_M = 0.01
@@ -48,6 +54,11 @@ CELL_M = 0.01
 TRANSIT_STEP_M = 0.04
 MOVE_BUDGET = 392  # 4000 sim steps / 10 per move, minus slack
 MAX_LOOK_ROUNDS = 8  # the budget, not this, is the usual stop
+# Insurance raster of the whole marker region once nothing visible is left: the camera never
+# sees |y| > ~0.25 and misses dim markers under some lighting, and the budget (about 390
+# moves against ~100-180 used) easily covers its ~95 moves. Off-screen bands go first.
+INSURANCE_STRIP_YS_M = (-0.305, 0.305, -0.218, 0.218, -0.131, 0.131, -0.044, 0.044)
+INSURANCE_RESERVE_MOVES = 25  # keep this many moves for a last look-and-mop-up
 # Dirt still there after its strip was swept gets two retries with the strip pulled toward
 # the table's centre line and lengthened (the pad may not land flat at the far edge); a
 # third identical sighting ends the run, since more of the same would not help.
@@ -60,13 +71,47 @@ LOOK_HEIGHT_M = 0.15
 record = make_recorder("spill_wipe_hard", TRACE, json_lines=True)
 MOVES = 0
 
+# The pad is symmetric under 180 deg about the approach axis, so each move has two
+# equivalent orientations. Far out on the table the IK service sometimes answers with the
+# wrist-flipped branch (see franka_ik_margin): the pad then sits 2-4 cm off and one edge
+# lifts 1-4 cm, leaving the markers under it. Keep whichever yaw solves cleanly; switching
+# costs a wrist turn that the next couple of 10-step moves absorb.
+PAD_YAWS_WXYZ = (DOWN_WXYZ, np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64))
+MIN_JOINT_MARGIN_RAD = 0.10
+IK_ATTEMPTS = 2
+PAD_YAW_INDEX = 0
+
+
+def solve_ik_flat(position: np.ndarray) -> np.ndarray:
+    """Joints for the pad flat at ``position``, in the first of its two yaws (current one
+    first) that solves clear of the joint limits; else the best-margin answer."""
+    global PAD_YAW_INDEX
+    best: tuple[np.ndarray, float, int] | None = None
+    for index in (PAD_YAW_INDEX, 1 - PAD_YAW_INDEX):
+        for _ in range(IK_ATTEMPTS):
+            joints = np.asarray(solve_ik(position, PAD_YAWS_WXYZ[index]), dtype=np.float64).reshape(7)  # noqa: F821
+            if not np.isfinite(joints).all():
+                continue
+            margin = franka_ik_margin(joints)
+            if best is None or margin > best[1]:
+                best = (joints, margin, index)
+            if margin >= MIN_JOINT_MARGIN_RAD:
+                if index != PAD_YAW_INDEX:
+                    record("pad_yaw_switch", yaw_index=index, position=position, margin=margin, moves=MOVES)
+                    PAD_YAW_INDEX = index
+                return joints
+    if best is None:
+        raise RuntimeError(f"IK returned non-finite joints for {position}")
+    record("ik_fallback", position=position, margin=best[1], moves=MOVES)
+    return best[0]
+
 
 def counted_move(position: np.ndarray) -> bool:
-    """move() against the budget: False (and no motion) once the budget is spent."""
+    """A flat-pad move against the budget: False (and no motion) once the budget is spent."""
     global MOVES
     if MOVES >= MOVE_BUDGET:
         return False
-    move(np.asarray(position, dtype=np.float64))
+    move_to_joints(solve_ik_flat(np.asarray(position, dtype=np.float64)))  # noqa: F821
     MOVES += 1
     return True
 
@@ -176,7 +221,7 @@ def wipe_strips(
     current_xy = np.asarray(start_xy, dtype=np.float64)
     moves_before = MOVES
     for index, (y_value, x_low, x_high) in enumerate(strips):
-        xs = inclusive_axis(x_low, x_high, WAYPOINT_STEP_M)
+        xs = inclusive_axis(x_low, x_high, WAYPOINT_STEP_HARD_M)
         if abs(current_xy[0] - x_high) < abs(current_xy[0] - x_low):
             xs = xs[::-1]
         entry = np.array([xs[0], y_value])
@@ -200,20 +245,30 @@ def wipe_strips(
     return current_xy
 
 
-def main() -> None:
-    record("pipeline_start", mode="S3", llm_calls=0, privileged_state=False, strategy="dirt_guided_raster")
-    table_z, cells = perceive_dirt("initial")
-    wipe_z = table_z + WIPE_HOVER_M
-    blind_swept: dict[float, int] = {-1.0: 0, 1.0: 0}
-    # The arm starts at its home pose, roughly above here.
-    current_xy = np.array([0.45, 0.0], dtype=np.float64)
+def look_again(current_xy: np.ndarray, wipe_z: float, table_z: float, phase: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """Raise the pad, move to the look pose and perceive; None once the budget is spent."""
+    if not (
+        counted_move([current_xy[0], current_xy[1], wipe_z + APPROACH_HEIGHT_M])
+        and transit(current_xy, LOOK_POSE_XY, table_z + LOOK_HEIGHT_M)
+    ):
+        return None
+    _, cells = perceive_dirt(phase)
+    return LOOK_POSE_XY.copy(), cells
+
+
+def wipe_visible(
+    cells: np.ndarray, current_xy: np.ndarray, wipe_z: float, table_z: float, blind_swept: dict[float, int], label: str, max_rounds: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Look-and-wipe rounds over the visible dirt (plus the off-screen band of any side where
+    dirt reaches the view's edge) until nothing is seen, the same cells persist through the
+    retries, or the budget runs out. Returns (last xy, last cells)."""
     previous_cells: np.ndarray | None = None
     stuck_rounds = 0
-    for round_index in range(MAX_LOOK_ROUNDS):
+    for round_index in range(max_rounds):
         if previous_cells is not None and len(cells) == len(previous_cells) and np.allclose(cells, previous_cells):
             stuck_rounds += 1
             if stuck_rounds > MAX_STUCK_RETRIES:
-                record("stuck", round=round_index, cells=int(len(cells)), total_moves=MOVES)
+                record("stuck", label=label, round=round_index, cells=int(len(cells)), total_moves=MOVES)
                 break
         else:
             stuck_rounds = 0
@@ -226,6 +281,7 @@ def main() -> None:
         strips = plan_strips(cells, blind_sides, retry=stuck_rounds)
         record(
             "plan",
+            label=label,
             round=round_index,
             retry=stuck_rounds,
             strips=[[round(v, 3) for v in strip] for strip in strips],
@@ -236,17 +292,37 @@ def main() -> None:
             break
         for side in blind_sides:
             blind_swept[side] += 1
-        current_xy = wipe_strips(strips, wipe_z, current_xy, f"round_{round_index}")
-        if MOVES >= MOVE_BUDGET or round_index == MAX_LOOK_ROUNDS - 1:
+        current_xy = wipe_strips(strips, wipe_z, current_xy, f"{label}_{round_index}")
+        if MOVES >= MOVE_BUDGET or round_index == max_rounds - 1:
             break
-        # Look again from a pose that keeps the arm out of the camera's view of the table.
-        if not (
-            counted_move([current_xy[0], current_xy[1], wipe_z + APPROACH_HEIGHT_M])
-            and transit(current_xy, LOOK_POSE_XY, table_z + LOOK_HEIGHT_M)
-        ):
+        looked = look_again(current_xy, wipe_z, table_z, f"after_{label}_{round_index}")
+        if looked is None:
             break
-        current_xy = LOOK_POSE_XY.copy()
-        _, cells = perceive_dirt(f"after_round_{round_index}")
+        current_xy, cells = looked
+    return current_xy, cells
+
+
+def main() -> None:
+    record("pipeline_start", mode="S3", llm_calls=0, privileged_state=False, strategy="dirt_guided_raster")
+    table_z, cells = perceive_dirt("initial")
+    wipe_z = table_z + WIPE_HOVER_HARD_M
+    blind_swept: dict[float, int] = {-1.0: 0, 1.0: 0}
+    # The arm starts at its home pose, roughly above here.
+    current_xy = np.array([0.45, 0.0], dtype=np.float64)
+    current_xy, cells = wipe_visible(cells, current_xy, wipe_z, table_z, blind_swept, "round", MAX_LOOK_ROUNDS)
+
+    # Insurance pass over everything the camera cannot vouch for, then one more mop-up.
+    if MOVES < MOVE_BUDGET - INSURANCE_RESERVE_MOVES:
+        strips = [(y, MARKER_X_RANGE_M[0] - X_MARGIN_M, MARKER_X_RANGE_M[1] + X_MARGIN_M) for y in INSURANCE_STRIP_YS_M]
+        if current_xy[1] > 0:
+            strips = [strip for pair in zip(strips[1::2], strips[0::2]) for strip in pair]
+        record("insurance_plan", strips=[[round(v, 3) for v in strip] for strip in strips], moves_so_far=MOVES)
+        current_xy = wipe_strips(strips, wipe_z, current_xy, "insurance")
+        looked = look_again(current_xy, wipe_z, table_z, "after_insurance")
+        if looked is not None:
+            current_xy, cells = looked
+            if len(cells):
+                wipe_visible(cells, current_xy, wipe_z, table_z, {-1.0: 2, 1.0: 2}, "mop_up", 3)
     record("raster_complete", total_moves=MOVES)
 
 

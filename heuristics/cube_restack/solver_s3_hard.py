@@ -36,15 +36,48 @@ GRASP_BELOW_CENTER_M = 0.010
 record = make_recorder("cube_restack_hard", TRACE, ARTIFACT_DIR)
 
 
-def square_top_down_grasp(perception: dict[str, Any]) -> dict[str, Any]:
+FINGER_GAP_M = 0.015  # an open finger sits this far outside the cube face it will close on
+NEIGHBOUR_HALF_DIAGONAL_M = 0.030  # half-diagonal of a 4 cm cube, with a little slack
+
+
+def finger_clearance(xy: np.ndarray, yaw: float, obstacles_xy: list[np.ndarray]) -> float:
+    """Smallest distance from either finger (closing axis = gripper y, at yaw) to any
+    neighbouring cube centre, minus that cube's half-diagonal; large when nothing is near."""
+    if not obstacles_xy:
+        return 1.0
+    closing = np.array([-math.sin(yaw), math.cos(yaw)])
+    reach = 0.5 * CUBE_SIDE_M + FINGER_GAP_M
+    clearance = 1.0
+    for finger in (xy + reach * closing, xy - reach * closing):
+        for obstacle in obstacles_xy:
+            clearance = min(clearance, float(np.linalg.norm(finger - np.asarray(obstacle)[:2])) - NEIGHBOUR_HALF_DIAGONAL_M)
+    return clearance
+
+
+def square_top_down_grasp(
+    perception: dict[str, Any],
+    obstacles_xy: list[np.ndarray] | None = None,
+    place_xy: np.ndarray | None = None,
+    place_obstacles_xy: list[np.ndarray] | None = None,
+) -> dict[str, Any]:
     """Top-down grasp at the cube's centre with the fingers' closing axis along the cube's
-    faces: yaw from the OBB of the cube's points, folded to the 90-degree-equivalent nearest
-    the wrist's neutral yaw."""
+    faces: yaw from the OBB of the cube's points. Of the two face pairs, close on the one
+    whose fingers stay clearer of the neighbouring cubes, both here and where the cube will
+    be put down: the cubes spawn within a few cm of each other and a descending finger can
+    topple the tower next door."""
     obb = get_oriented_bounding_box_from_3d_points(np.asarray(perception["points_base"], dtype=np.float64))
     axes = np.asarray(obb["R"], dtype=np.float64)
     horizontal = axes[:2, int(np.argmax(np.linalg.norm(axes[:2, :], axis=0)))]
-    yaw = math.atan2(horizontal[1], horizontal[0])
-    yaw = (yaw + math.pi / 4) % (math.pi / 2) - math.pi / 4
+    base_yaw = math.atan2(horizontal[1], horizontal[0])
+    base_yaw = (base_yaw + math.pi / 4) % (math.pi / 2) - math.pi / 4
+    xy = np.asarray(perception["center"][:2], dtype=np.float64)
+    candidates = []
+    for yaw in (base_yaw, base_yaw + math.pi / 2 if base_yaw <= 0 else base_yaw - math.pi / 2):
+        clearance = finger_clearance(xy, yaw, obstacles_xy or [])
+        if place_xy is not None:
+            clearance = min(clearance, finger_clearance(np.asarray(place_xy)[:2], yaw, place_obstacles_xy or []))
+        candidates.append((clearance, -abs(yaw), yaw))
+    clearance, _, yaw = max(candidates)
     rotation = Rotation.from_euler("z", yaw).as_matrix() @ Rotation.from_quat([0.0, 1.0, 0.0, 0.0]).as_matrix()
     position = np.asarray(perception["center"], dtype=np.float64).copy()
     position[2] -= GRASP_BELOW_CENTER_M
@@ -63,12 +96,14 @@ def square_top_down_grasp(perception: dict[str, Any]) -> dict[str, Any]:
         "rank": 0.0,
         "source": "square_top_down",
         "yaw_deg": math.degrees(yaw),
+        "finger_clearance_m": clearance,
     }
     record(
         "grasp_selected",
         colour=perception["colour"],
         source=grasp["source"],
         yaw_deg=grasp["yaw_deg"],
+        finger_clearance_m=clearance,
         position=position,
         quaternion=grasp["quaternion"],
     )
@@ -99,7 +134,11 @@ def move_cube_onto(colour: str, base_colour: str, phase: str) -> dict[str, Any]:
     """Perceive both cubes, pick ``colour`` and place it on ``base_colour``."""
     moving = perceive_cube(colour, phase)
     base_cube = perceive_cube(base_colour, phase)
-    grasp = square_top_down_grasp(moving)
+    # Green comes off the red cube, which stays where green was; red leaves nothing behind.
+    left_behind = [moving["center"][:2]] if colour == "green" else []
+    grasp = square_top_down_grasp(
+        moving, obstacles_xy=[base_cube["center"][:2]], place_xy=base_cube["center"][:2], place_obstacles_xy=left_behind
+    )
     offset = pick_cube(moving, grasp)
     target = center_on_top_of(base_cube)
     record("stack_target", cube=colour, base=base_colour, center=target)

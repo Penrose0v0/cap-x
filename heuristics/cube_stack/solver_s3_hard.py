@@ -74,6 +74,7 @@ def square_top_down_grasp(
     obstacles_xy: list[np.ndarray] | None = None,
     place_xy: np.ndarray | None = None,
     place_obstacles_xy: list[np.ndarray] | None = None,
+    grasp_z: float | None = None,
 ) -> dict[str, Any]:
     """Top-down grasp at the cube's centre with the fingers' closing axis along the cube's
     faces: yaw from the OBB of the cube's points. Of the two face pairs, close on the one
@@ -94,7 +95,7 @@ def square_top_down_grasp(
     clearance, _, yaw = max(candidates)
     rotation = Rotation.from_euler("z", yaw).as_matrix() @ Rotation.from_quat([0.0, 1.0, 0.0, 0.0]).as_matrix()
     position = np.asarray(geometry["center"], dtype=np.float64).copy()
-    position[2] = float(geometry["top_z"]) - 0.5 * side_m - GRASP_BELOW_CENTER_M
+    position[2] = float(geometry["top_z"]) - 0.5 * side_m - GRASP_BELOW_CENTER_M if grasp_z is None else float(grasp_z)
     pose = np.eye(4, dtype=np.float64)
     pose[:3, :3] = rotation
     pose[:3, 3] = position
@@ -282,46 +283,213 @@ def select_tower_and_cube_a(
     return tower, cube_a
 
 
+# --- Colour-first perception -------------------------------------------------------------
+# Under the preset the tower cubes keep the task's fixed material colours (cubeA red, cubeB
+# green, cubeC blue), which separate touching cubes far more reliably than depth plateaus do,
+# and their sides are known, so every height comes from the table plane instead of the
+# depth-derived top (which reads 1-2 cm high). The depth pipeline above stays as the fallback
+# for scenes where the colours do not resolve (colour-shift variants retint the cubes alike).
+TOWER_COLOURS = {"cubeA": "red", "cubeB": "green", "cubeC": "blue"}
+CUBE_SIDES_M = {"cubeA": CUBE_A_SIDE_M, "cubeB": CUBE_B_SIDE_M, "cubeC": CUBE_C_SIDE_M}
+COLOUR_MIN_CHANNEL = 45
+COLOUR_MIN_DOMINANCE = 18
+COLOUR_MIN_PIXELS = 60
+MIN_CUBE_TOP_ABOVE_TABLE_M = 0.020
+TOP_BAND_M = 0.006  # points this close to the top are the top face: yaw and centre come from them
+PLACE_DROP_M = 0.006  # release this far above the resting height
+
+
+class ColourPerceptionError(RuntimeError):
+    """A tower cube's colour did not resolve to one usable component."""
+
+
+def colour_components(rgb: np.ndarray, colour: str) -> list[dict[str, Any]]:
+    """Connected components of pixels where ``colour``'s channel dominates the other two."""
+    image = np.asarray(rgb, dtype=np.int16)
+    channels = {"red": image[..., 0], "green": image[..., 1], "blue": image[..., 2]}
+    channel = channels[colour]
+    others = [value for key, value in channels.items() if key != colour]
+    dominance = channel - np.maximum(others[0], others[1])
+    raw = (channel > COLOUR_MIN_CHANNEL) & (dominance > COLOUR_MIN_DOMINANCE)
+    structure = np.ones((3, 3), dtype=bool)
+    cleaned = ndimage.binary_closing(raw, structure=structure, iterations=2)
+    cleaned = ndimage.binary_opening(cleaned, structure=structure, iterations=1)
+    labels, count = ndimage.label(cleaned)
+    components = []
+    for component_id in range(1, count + 1):
+        component = labels == component_id
+        pixels = int(component.sum())
+        if pixels < COLOUR_MIN_PIXELS:
+            continue
+        rows, cols = np.nonzero(component)
+        components.append(
+            {
+                "mask": component,
+                "pixels": pixels,
+                "dominance": float(np.median(dominance[component])),
+                "box": [float(cols.min()), float(rows.min()), float(cols.max() + 1), float(rows.max() + 1)],
+            }
+        )
+    return components
+
+
+def perceive_coloured_cubes(phase: str, names: list[str]) -> dict[str, Any]:
+    """Each named tower cube from its colour mask: top-face centre, yaw points and known side.
+    Raises ColourPerceptionError when a colour has no component of cube height on the table."""
+    observation = get_observation()
+    camera = observation[CAMERA_NAME]
+    rgb = np.asarray(camera["images"]["rgb"], dtype=np.uint8)
+    depth = _depth_2d(camera["images"]["depth"])
+    points_camera, valid = deproject_depth_image(depth, camera["intrinsics"])
+    height, width = valid.shape
+    points_base = transform_points(camera["pose_mat"], points_camera.reshape(-1, 3)).reshape(height, width, 3)
+    flat_points = points_base.reshape(-1, 3)
+    finite = np.isfinite(flat_points).all(axis=1)
+    if int(finite.sum()) < 1000:
+        raise RuntimeError("insufficient finite depth points to estimate table")
+    table_height = estimate_table_height(flat_points[finite])
+
+    cubes: dict[str, dict[str, Any]] = {}
+    for name in names:
+        colour = TOWER_COLOURS[name]
+        usable = []
+        for component in colour_components(rgb, colour):
+            points = points_base[component["mask"] & valid]
+            points = points[np.isfinite(points).all(axis=1)]
+            if len(points) < COLOUR_MIN_PIXELS:
+                continue
+            top_z = float(np.quantile(points[:, 2], 0.90))
+            if not (table_height + MIN_CUBE_TOP_ABOVE_TABLE_M < top_z < table_height + MAX_CUBE_TOP_ABOVE_TABLE_M):
+                continue
+            centre_xy = points[:, :2].mean(axis=0)
+            if not (WORKSPACE_X_RANGE[0] < centre_xy[0] < WORKSPACE_X_RANGE[1] and WORKSPACE_Y_RANGE[0] < centre_xy[1] < WORKSPACE_Y_RANGE[1]):
+                continue
+            usable.append((component["pixels"], component, top_z, points))
+        if not usable:
+            raise ColourPerceptionError(f"no {colour} component of cube height for {name} ({phase})")
+        _, component, top_z, points = max(usable, key=lambda item: item[0])
+        interior = erode_mask(component["mask"], iterations=1)
+        mask = interior if int(interior.sum()) >= MIN_MASK_PIXELS else component["mask"]
+        geometry = estimate_object_geometry(points_camera, mask, camera["pose_mat"], CUBE_SIDES_M[name])
+        top_band = points[points[:, 2] >= top_z - TOP_BAND_M]
+        if len(top_band) >= 30:
+            geometry["points_base"] = top_band
+        cubes[name] = {
+            "name": name,
+            "colour": colour,
+            "mask": component["mask"],
+            "interior": interior,
+            "box": component["box"],
+            "pixels": component["pixels"],
+            "dominance": component["dominance"],
+            "geometry": geometry,
+            "top_z": float(geometry["top_z"]),
+            "center_xy": np.asarray(geometry["center"][:2], dtype=np.float64),
+            "footprint": float(np.sqrt(np.prod(np.sort(geometry["obb_extent"][:2])))),
+        }
+    record(
+        "colour_perception",
+        phase=phase,
+        table_height=table_height,
+        cubes={name: {"center_xy": cube["center_xy"], "top_z": cube["top_z"], "pixels": cube["pixels"], "dominance": cube["dominance"]} for name, cube in cubes.items()},
+    )
+    return {"phase": phase, "observation": observation, "camera": camera, "rgb": rgb, "depth": depth, "table_height": table_height, "cubes": cubes}
+
+
+def resting_base(center_xy: np.ndarray, top_above_table_m: float, table_height: float) -> dict[str, Any]:
+    """A base description for place_on_base whose top height comes from the table plane and the
+    known cube sides (plus the release drop), not from the biased depth top."""
+    return {"geometry": {"center": np.array([center_xy[0], center_xy[1], table_height]), "top_z": table_height + top_above_table_m + PLACE_DROP_M - RELEASE_CLEARANCE_M}}
+
+
+def stack_colour_stage_1(initial: dict[str, Any]) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
+    """cubeB onto cubeC from the colour perception. Returns (grasp_b, cubeA xy, cubeC xy)."""
+    table_height = initial["table_height"]
+    cube_a, cube_b, cube_c = (initial["cubes"][name] for name in ("cubeA", "cubeB", "cubeC"))
+    save_detection_overlay("initial", initial["rgb"], [cube_b, cube_c])
+    grasp_b = square_top_down_grasp(
+        cube_b["geometry"], CUBE_B_SIDE_M,
+        obstacles_xy=[cube_a["center_xy"], cube_c["center_xy"]], place_xy=cube_c["center_xy"], place_obstacles_xy=[cube_a["center_xy"]],
+        grasp_z=table_height + 0.5 * CUBE_B_SIDE_M,
+    )
+    quaternion_b = np.asarray(grasp_b["quaternion"], dtype=np.float64)
+    offset_b = pick_object(cube_b, grasp_b)
+    place_on_base(resting_base(cube_c["center_xy"], CUBE_C_SIDE_M, table_height), CUBE_B_SIDE_M, offset_b, quaternion_b)
+    return grasp_b, cube_a["center_xy"].copy(), cube_c["center_xy"].copy()
+
+
+def stack_colour_stage_2(after_base: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """cubeA onto the B-on-C tower (its top is cubeB's top face). Returns (grasp_a, tower)."""
+    table_height = after_base["table_height"]
+    cube_a, tower = after_base["cubes"]["cubeA"], after_base["cubes"]["cubeB"]
+    save_detection_overlay("after_base", after_base["rgb"], [cube_a, tower])
+    grasp_a = square_top_down_grasp(
+        cube_a["geometry"], CUBE_A_SIDE_M, obstacles_xy=[tower["center_xy"]], place_xy=tower["center_xy"],
+        grasp_z=table_height + 0.5 * CUBE_A_SIDE_M,
+    )
+    quaternion_a = np.asarray(grasp_a["quaternion"], dtype=np.float64)
+    offset_a = pick_object(cube_a, grasp_a)
+    place_on_base(resting_base(tower["center_xy"], CUBE_C_SIDE_M + CUBE_B_SIDE_M, table_height), CUBE_A_SIDE_M, offset_a, quaternion_a)
+    return grasp_a, tower
+
+
 def main() -> None:
     global RESULT
 
     np.random.seed(0)
     record("pipeline_start", mode="S3", llm_calls=0, tower=["cubeA", "cubeB", "cubeC"])
+    perception_modes: list[str] = []
+    xy_of = lambda blob: np.asarray(blob["geometry"]["center"][:2], dtype=np.float64)
 
     # Stage 1: cubeB onto cubeC.
-    initial = perceive_blobs("initial")
-    cube_a, cube_b, cube_c = select_tower_cubes(initial["blobs"], initial["table_height"])
-    save_detection_overlay("initial", initial["rgb"], [cube_a, cube_b, cube_c])
-    cube_a_initial_xy = np.asarray(cube_a["geometry"]["center"][:2], dtype=np.float64).copy()
-
-    xy_of = lambda blob: np.asarray(blob["geometry"]["center"][:2], dtype=np.float64)
-    others = [xy_of(b) for b in initial["blobs"] if b is not cube_b and b is not cube_c]
-    grasp_b = square_top_down_grasp(
-        cube_b["geometry"], CUBE_B_SIDE_M,
-        obstacles_xy=others + [xy_of(cube_c)], place_xy=xy_of(cube_c), place_obstacles_xy=others,
-    )
+    try:
+        initial = perceive_coloured_cubes("initial", ["cubeA", "cubeB", "cubeC"])
+        grasp_b, cube_a_initial_xy, cube_c_xy = stack_colour_stage_1(initial)
+        perception_modes.append("colour")
+    except ColourPerceptionError as exc:
+        record("colour_fallback", phase="initial", error=repr(exc))
+        initial = perceive_blobs("initial")
+        cube_a, cube_b, cube_c = select_tower_cubes(initial["blobs"], initial["table_height"])
+        save_detection_overlay("initial", initial["rgb"], [cube_a, cube_b, cube_c])
+        cube_a_initial_xy = xy_of(cube_a).copy()
+        cube_c_xy = xy_of(cube_c).copy()
+        others = [xy_of(b) for b in initial["blobs"] if b is not cube_b and b is not cube_c]
+        grasp_b = square_top_down_grasp(
+            cube_b["geometry"], CUBE_B_SIDE_M,
+            obstacles_xy=others + [xy_of(cube_c)], place_xy=xy_of(cube_c), place_obstacles_xy=others,
+        )
+        offset_b = pick_object(cube_b, grasp_b)
+        place_on_base(cube_c, CUBE_B_SIDE_M, offset_b, np.asarray(grasp_b["quaternion"], dtype=np.float64))
+        perception_modes.append("depth")
     quaternion_b = np.asarray(grasp_b["quaternion"], dtype=np.float64)
-    offset_b = pick_object(cube_b, grasp_b)
-    place_on_base(cube_c, CUBE_B_SIDE_M, offset_b, quaternion_b)
 
     # Stage 2: cubeA onto the B-on-C tower.
     look_away(initial["table_height"], quaternion_b)
-    after_base = perceive_blobs("after_base")
-    tower, cube_a = select_tower_and_cube_a(after_base["blobs"], cube_a_initial_xy, after_base["table_height"])
-    save_detection_overlay("after_base", after_base["rgb"], [cube_a, tower])
-    grasp_a = square_top_down_grasp(
-        cube_a["geometry"], CUBE_A_SIDE_M,
-        obstacles_xy=[xy_of(b) for b in after_base["blobs"] if b is not cube_a], place_xy=xy_of(tower),
-        place_obstacles_xy=[xy_of(b) for b in after_base["blobs"] if b is not cube_a and b is not tower],
-    )
-    quaternion_a = np.asarray(grasp_a["quaternion"], dtype=np.float64)
-    offset_a = pick_object(cube_a, grasp_a)
-    place_on_base(tower, CUBE_A_SIDE_M, offset_a, quaternion_a)
-    look_away(initial["table_height"], quaternion_a)
+    try:
+        after_base = perceive_coloured_cubes("after_base", ["cubeA", "cubeB"])
+        grasp_a, tower = stack_colour_stage_2(after_base)
+        tower_top_z = float(tower["top_z"])
+        perception_modes.append("colour")
+    except ColourPerceptionError as exc:
+        record("colour_fallback", phase="after_base", error=repr(exc))
+        after_base = perceive_blobs("after_base")
+        tower, cube_a = select_tower_and_cube_a(after_base["blobs"], cube_a_initial_xy, after_base["table_height"])
+        save_detection_overlay("after_base", after_base["rgb"], [cube_a, tower])
+        grasp_a = square_top_down_grasp(
+            cube_a["geometry"], CUBE_A_SIDE_M,
+            obstacles_xy=[xy_of(b) for b in after_base["blobs"] if b is not cube_a], place_xy=xy_of(tower),
+            place_obstacles_xy=[xy_of(b) for b in after_base["blobs"] if b is not cube_a and b is not tower],
+        )
+        offset_a = pick_object(cube_a, grasp_a)
+        place_on_base(tower, CUBE_A_SIDE_M, offset_a, np.asarray(grasp_a["quaternion"], dtype=np.float64))
+        tower_top_z = float(tower["top_z"])
+        perception_modes.append("depth")
+    look_away(initial["table_height"], np.asarray(grasp_a["quaternion"], dtype=np.float64))
 
     diagnostics: dict[str, Any] = {
-        "cubeC_center_xy": cube_c["geometry"]["center"][:2].tolist(),
-        "tower_top_z_after_base": tower["top_z"],
+        "cubeC_center_xy": cube_c_xy.tolist(),
+        "tower_top_z_after_base": tower_top_z,
+        "perception_modes": perception_modes,
     }
     try:
         final = perceive_single("final")
