@@ -41,19 +41,57 @@ MAX_CUBE_TOP_ABOVE_TABLE_M = 0.15  # taller blobs are the arm, never a cube or t
 # ~1 cm high, and a grasp that lands at the true top edge slips (the GraspNet grasps the base
 # solver succeeds with sit about this much below the centre too).
 GRASP_BELOW_CENTER_M = 0.010
+# Top-face plateau detection (see top_face_pieces).
+PLATEAU_BIN_M = 0.002
+PLATEAU_MIN_PIXELS = 40
+PLATEAU_MIN_GAP_M = 0.007
+PLATEAU_HALF_WIDTH_M = 0.005
+TWO_CUBE_EXTENT_M = 0.070
+FINGER_GAP_M = 0.015  # open finger sits this far outside the cube face it will close on
+NEIGHBOUR_HALF_DIAGONAL_M = 0.036  # half-diagonal of the 5 cm cube
+MAX_PIECE_ASPECT = 2.5  # a cube top is square; the side-face strips plateau detection can leave are not  # one cube's top is at most ~0.06 m across (5 cm cube, diagonal view)
 
 record = make_recorder("cube_stack_hard", TRACE, ARTIFACT_DIR)
 
 
-def square_top_down_grasp(geometry: dict[str, Any], side_m: float) -> dict[str, Any]:
+def finger_clearance(xy: np.ndarray, yaw: float, side_m: float, obstacles_xy: list[np.ndarray]) -> float:
+    """Smallest distance from either finger (closing axis = gripper y, at yaw) to any
+    neighbouring cube centre, minus that cube's half-diagonal; large when nothing is near."""
+    if not obstacles_xy:
+        return 1.0
+    closing = np.array([-math.sin(yaw), math.cos(yaw)])
+    reach = 0.5 * side_m + FINGER_GAP_M
+    clearance = 1.0
+    for finger in (xy + reach * closing, xy - reach * closing):
+        for obstacle in obstacles_xy:
+            clearance = min(clearance, float(np.linalg.norm(finger - obstacle)) - NEIGHBOUR_HALF_DIAGONAL_M)
+    return clearance
+
+
+def square_top_down_grasp(
+    geometry: dict[str, Any],
+    side_m: float,
+    obstacles_xy: list[np.ndarray] | None = None,
+    place_xy: np.ndarray | None = None,
+    place_obstacles_xy: list[np.ndarray] | None = None,
+) -> dict[str, Any]:
     """Top-down grasp at the cube's centre with the fingers' closing axis along the cube's
-    faces: yaw from the OBB of the cube's points, folded to the 90-degree-equivalent nearest
-    the wrist's neutral yaw."""
+    faces: yaw from the OBB of the cube's points. Of the two face pairs, close on the one
+    whose fingers stay clearer of neighbouring cubes, both here and (if given) where the
+    cube will be put down: the three cubes share a small placement region and often touch."""
     obb = get_oriented_bounding_box_from_3d_points(np.asarray(geometry["points_base"], dtype=np.float64))
     axes = np.asarray(obb["R"], dtype=np.float64)
     horizontal = axes[:2, int(np.argmax(np.linalg.norm(axes[:2, :], axis=0)))]
-    yaw = math.atan2(horizontal[1], horizontal[0])
-    yaw = (yaw + math.pi / 4) % (math.pi / 2) - math.pi / 4
+    base_yaw = math.atan2(horizontal[1], horizontal[0])
+    base_yaw = (base_yaw + math.pi / 4) % (math.pi / 2) - math.pi / 4
+    xy = np.asarray(geometry["center"][:2], dtype=np.float64)
+    candidates = []
+    for yaw in (base_yaw, base_yaw + math.pi / 2 if base_yaw <= 0 else base_yaw - math.pi / 2):
+        clearance = finger_clearance(xy, yaw, side_m, obstacles_xy or [])
+        if place_xy is not None:
+            clearance = min(clearance, finger_clearance(np.asarray(place_xy), yaw, side_m, place_obstacles_xy or []))
+        candidates.append((clearance, -abs(yaw), yaw))
+    clearance, _, yaw = max(candidates)
     rotation = Rotation.from_euler("z", yaw).as_matrix() @ Rotation.from_quat([0.0, 1.0, 0.0, 0.0]).as_matrix()
     position = np.asarray(geometry["center"], dtype=np.float64).copy()
     position[2] = float(geometry["top_z"]) - 0.5 * side_m - GRASP_BELOW_CENTER_M
@@ -72,8 +110,9 @@ def square_top_down_grasp(geometry: dict[str, Any], side_m: float) -> dict[str, 
         "rank": 0.0,
         "source": "square_top_down",
         "yaw_deg": math.degrees(yaw),
+        "finger_clearance_m": clearance,
     }
-    record("grasp_selected", source=grasp["source"], yaw_deg=grasp["yaw_deg"], position=position, quaternion=grasp["quaternion"])
+    record("grasp_selected", source=grasp["source"], yaw_deg=grasp["yaw_deg"], finger_clearance_m=clearance, position=position, quaternion=grasp["quaternion"])
     return grasp
 
 
@@ -85,9 +124,56 @@ def look_away(table_height: float, quaternion: np.ndarray) -> None:
     )
 
 
+def top_face_pieces(
+    det: dict[str, Any], points_base: np.ndarray, rgb: np.ndarray, table_height: float
+) -> list[dict[str, Any]]:
+    """Split one foreground component into cube top faces. Three cubes in the small
+    placement region often touch, and the base solver's depth blobs then merge; but their
+    tops are horizontal plateaus (4 cm cubes 1 cm below the 5 cm cube, towers higher still),
+    so the component's z-histogram has one peak per top. Pixels within a few mm of a peak
+    form that top's layer (side faces drop out), the layer's connected components are the
+    pieces, and a piece too wide for one cube (two 4 cm cubes touching at the same height)
+    is split into its blue and non-blue halves: cubeC is the only blue cube under every
+    preset. Falls back to the whole component when no plateau is found."""
+    z_image = points_base[:, :, 2]
+    mask = det["mask"]
+    z_values = z_image[mask]
+    z_values = z_values[np.isfinite(z_values)]
+    low, high = table_height + 0.02, table_height + 0.16
+    counts, edges = np.histogram(z_values, bins=np.arange(low, high + PLATEAU_BIN_M, PLATEAU_BIN_M))
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    peaks: list[float] = []
+    for index in range(len(counts)):
+        window = counts[max(0, index - 2) : index + 3]
+        if counts[index] >= PLATEAU_MIN_PIXELS and counts[index] == window.max():
+            if not peaks or centers[index] - peaks[-1] > PLATEAU_MIN_GAP_M:
+                peaks.append(float(centers[index]))
+    pieces: list[dict[str, Any]] = []
+    blueness = rgb[:, :, 2].astype(np.float64) - np.maximum(rgb[:, :, 0], rgb[:, :, 1]).astype(np.float64)
+    for peak in peaks:
+        layer = mask & np.isfinite(z_image) & (np.abs(z_image - peak) < PLATEAU_HALF_WIDTH_M)
+        for piece in component_detections(layer, points_base, MIN_MASK_PIXELS):
+            xy = points_base[piece["mask"]][:, :2]
+            xy = xy[np.isfinite(xy).all(axis=1)]
+            if len(xy) and float(np.ptp(xy, axis=0).max()) > TWO_CUBE_EXTENT_M:
+                blue_part = piece["mask"] & (blueness > 0)
+                other_part = piece["mask"] & ~(blueness > 0)
+                halves = [
+                    half
+                    for part in (blue_part, other_part)
+                    for half in component_detections(part, points_base, MIN_MASK_PIXELS)
+                ]
+                pieces.extend(halves if halves else [piece])
+            else:
+                pieces.append(piece)
+    record("top_face_pieces", plateaus=[round(p - table_height, 3) for p in peaks], pieces=len(pieces))
+    return pieces if pieces else [det]
+
+
 def perceive_blobs(phase: str) -> dict[str, Any]:
-    """Every workspace-foreground blob with its fitted geometry, footprint, aspect ratio and
-    mean blueness (the base solver's perceive_pair without the pair selection)."""
+    """Every cube top face in the workspace with its fitted geometry, footprint, aspect
+    ratio and mean blueness (the base solver's perceive_pair without the pair selection,
+    with touching cubes split apart by top_face_pieces)."""
     observation = get_observation()
     camera = observation[CAMERA_NAME]
     rgb = np.asarray(camera["images"]["rgb"], dtype=np.uint8)
@@ -107,25 +193,27 @@ def perceive_blobs(phase: str) -> dict[str, Any]:
 
     blobs: list[dict[str, Any]] = []
     for det in component_detections(fg_mask, points_base, MIN_MASK_PIXELS):
-        interior = erode_mask(det["mask"], iterations=1)
-        try:
-            geometry = estimate_object_geometry(
-                points_camera, interior, camera["pose_mat"], CUBE_A_SIDE_M
+        for piece in top_face_pieces(det, points_base, rgb, table_height):
+            try:
+                geometry = estimate_object_geometry(
+                    points_camera, piece["mask"], camera["pose_mat"], CUBE_A_SIDE_M
+                )
+            except RuntimeError:
+                continue
+            extent_xy = np.sort(geometry["obb_extent"][:2])
+            if extent_xy[1] / max(extent_xy[0], 1e-6) > MAX_PIECE_ASPECT:
+                continue
+            pixels = rgb[piece["mask"]].astype(np.float64)
+            blobs.append(
+                {
+                    **piece,
+                    "interior": piece["mask"],
+                    "geometry": geometry,
+                    "footprint": float(np.sqrt(extent_xy[0] * extent_xy[1])),
+                    "aspect": float(extent_xy[1] / max(extent_xy[0], 1e-6)),
+                    "blueness": float(np.mean(pixels[:, 2] - np.maximum(pixels[:, 0], pixels[:, 1]))),
+                }
             )
-        except RuntimeError:
-            continue
-        extent_xy = np.sort(geometry["obb_extent"][:2])
-        pixels = rgb[det["mask"]].astype(np.float64)
-        blobs.append(
-            {
-                **det,
-                "interior": interior,
-                "geometry": geometry,
-                "footprint": float(np.sqrt(extent_xy[0] * extent_xy[1])),
-                "aspect": float(extent_xy[1] / max(extent_xy[0], 1e-6)),
-                "blueness": float(np.mean(pixels[:, 2] - np.maximum(pixels[:, 0], pixels[:, 1]))),
-            }
-        )
     record(
         "blobs",
         phase=phase,
@@ -156,14 +244,18 @@ def _summary(blob: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def select_tower_cubes(blobs: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """(cubeA, cubeB, cubeC) from the initial blobs: B is the largest, C the bluer of the two
-    4 cm cubes, A the remaining one -- a distractor cylinder (4 cm wide, like cubeA) is
-    separated from cubeA by its smaller top-face mask."""
+def select_tower_cubes(
+    blobs: list[dict[str, Any]], table_height: float
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """(cubeA, cubeB, cubeC) from the initial blobs: B is the tallest (its 5 cm top sits 1 cm
+    above the 4 cm cubes'), C the bluer of the rest, A the remaining one -- a distractor
+    cylinder (4 cm wide and tall, like cubeA) is separated from cubeA by its smaller
+    top-face mask."""
+    blobs = [b for b in blobs if b["top_z"] < table_height + MAX_CUBE_TOP_ABOVE_TABLE_M]
     if len(blobs) < 3:
         raise RuntimeError(f"stack_3_cubes needs >=3 workspace blobs, got {len(blobs)}")
     squareish = [blob for blob in blobs if blob["aspect"] <= MAX_SQUARE_ASPECT]
-    pool = sorted(squareish if len(squareish) >= 3 else blobs, key=lambda b: b["footprint"], reverse=True)
+    pool = sorted(squareish if len(squareish) >= 3 else blobs, key=lambda b: b["top_z"], reverse=True)
     cube_b = pool[0]
     rest = pool[1:]
     cube_c = max(rest, key=lambda b: b["blueness"])
@@ -198,11 +290,16 @@ def main() -> None:
 
     # Stage 1: cubeB onto cubeC.
     initial = perceive_blobs("initial")
-    cube_a, cube_b, cube_c = select_tower_cubes(initial["blobs"])
+    cube_a, cube_b, cube_c = select_tower_cubes(initial["blobs"], initial["table_height"])
     save_detection_overlay("initial", initial["rgb"], [cube_a, cube_b, cube_c])
     cube_a_initial_xy = np.asarray(cube_a["geometry"]["center"][:2], dtype=np.float64).copy()
 
-    grasp_b = square_top_down_grasp(cube_b["geometry"], CUBE_B_SIDE_M)
+    xy_of = lambda blob: np.asarray(blob["geometry"]["center"][:2], dtype=np.float64)
+    others = [xy_of(b) for b in initial["blobs"] if b is not cube_b and b is not cube_c]
+    grasp_b = square_top_down_grasp(
+        cube_b["geometry"], CUBE_B_SIDE_M,
+        obstacles_xy=others + [xy_of(cube_c)], place_xy=xy_of(cube_c), place_obstacles_xy=others,
+    )
     quaternion_b = np.asarray(grasp_b["quaternion"], dtype=np.float64)
     offset_b = pick_object(cube_b, grasp_b)
     place_on_base(cube_c, CUBE_B_SIDE_M, offset_b, quaternion_b)
@@ -212,7 +309,11 @@ def main() -> None:
     after_base = perceive_blobs("after_base")
     tower, cube_a = select_tower_and_cube_a(after_base["blobs"], cube_a_initial_xy, after_base["table_height"])
     save_detection_overlay("after_base", after_base["rgb"], [cube_a, tower])
-    grasp_a = square_top_down_grasp(cube_a["geometry"], CUBE_A_SIDE_M)
+    grasp_a = square_top_down_grasp(
+        cube_a["geometry"], CUBE_A_SIDE_M,
+        obstacles_xy=[xy_of(b) for b in after_base["blobs"] if b is not cube_a], place_xy=xy_of(tower),
+        place_obstacles_xy=[xy_of(b) for b in after_base["blobs"] if b is not cube_a and b is not tower],
+    )
     quaternion_a = np.asarray(grasp_a["quaternion"], dtype=np.float64)
     offset_a = pick_object(cube_a, grasp_a)
     place_on_base(tower, CUBE_A_SIDE_M, offset_a, quaternion_a)
