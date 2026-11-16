@@ -125,4 +125,5 @@ def main() -> None:
     record("handover_complete", arm1_grasp=arm1_grasp)
 
 
-main()
+if __name__ == "__main__":
+    main()
