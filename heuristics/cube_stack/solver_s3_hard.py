@@ -117,6 +117,82 @@ def square_top_down_grasp(
     return grasp
 
 
+# The IK service sometimes answers a far pose (x > ~0.7) with the wrist-flipped branch
+# (franka_ik_margin < 0) or with q7 clamped at its limit (margin 0.15): the hand then stops
+# 2-8 cm short, or the joint-space move to it swings the arm through the cubes. The gripper is
+# symmetric under 180 deg about its approach axis and so is a cube, so each move may use
+# either twin. The twin is chosen where it matters most (the grasp / place pose, before the
+# descent starts) and kept through the descent: turning the wrist around a cube it is
+# closing on knocks the neighbours.
+GRIPPER_TWIN_INDEX = 0
+MIN_IK_MARGIN_RAD = 0.16  # above the solver's own 0.15 clamp: a clamped q7 is a compromised pose
+TWIN_SWITCH_LABELS = ("hover", "pregrasp", "preplace", "look", "lift", "retract")
+HOVER_ABOVE_TABLE_M = 0.25  # first waypoint of every pick: a straight joint-space move from the look pose to a low pregrasp can sweep through the tower
+TABLE_HEIGHT_M = -0.12  # refreshed from the first perception
+
+
+def choose_twin(position: np.ndarray, quaternion: np.ndarray, label: str) -> None:
+    """Set the twin for the coming sequence from the pose that constrains it most."""
+    global GRIPPER_TWIN_INDEX
+    _, index, margin = solve_ik_symmetric(solve_ik, position, quaternion, preferred=GRIPPER_TWIN_INDEX, min_margin=MIN_IK_MARGIN_RAD)  # noqa: F821
+    if index != GRIPPER_TWIN_INDEX:
+        record("gripper_twin_switch", label=label, twin=index, margin=margin)
+    GRIPPER_TWIN_INDEX = index
+
+
+def move_pose(label: str, position: np.ndarray, quaternion: np.ndarray) -> None:  # overrides the base solver's
+    global GRIPPER_TWIN_INDEX
+    target_position = np.asarray(position, dtype=np.float64).reshape(3)
+    target_quaternion = np.asarray(quaternion, dtype=np.float64).reshape(4)
+    if label.startswith(TWIN_SWITCH_LABELS):
+        joints, index, margin = solve_ik_symmetric(solve_ik, target_position, target_quaternion, preferred=GRIPPER_TWIN_INDEX, min_margin=MIN_IK_MARGIN_RAD)  # noqa: F821
+        if index != GRIPPER_TWIN_INDEX:
+            record("gripper_twin_switch", label=label, twin=index, margin=margin)
+            GRIPPER_TWIN_INDEX = index
+    else:
+        index = GRIPPER_TWIN_INDEX
+        quaternion_used = target_quaternion if index == 0 else quaternion_wxyz_flipped(target_quaternion)
+        joints = np.asarray(solve_ik(target_position, quaternion_used), dtype=np.float64).reshape(7)  # noqa: F821
+        margin = franka_ik_margin(joints)
+    record("motion", label=label, position=target_position, quaternion=target_quaternion, twin=index, ik_margin=margin)
+    move_to_joints(joints)  # noqa: F821
+
+
+def pick_object(detection: dict[str, Any], grasp: dict[str, Any]) -> np.ndarray:  # overrides the base solver's
+    """Hover above, approach, grasp, lift. Returns center_minus_grasp offset (base frame)."""
+    grasp_pos = np.asarray(grasp["position"], dtype=np.float64)
+    quaternion = np.asarray(grasp["quaternion"], dtype=np.float64)
+    approach_axis = np.asarray(grasp["approach_axis"], dtype=np.float64)
+    pregrasp = grasp_pos - APPROACH_DISTANCE_M * approach_axis
+    hover = np.array([grasp_pos[0], grasp_pos[1], TABLE_HEIGHT_M + HOVER_ABOVE_TABLE_M])
+    choose_twin(grasp_pos, quaternion, "grasp_plan")
+    open_gripper()  # noqa: F821
+    move_pose("hover_target", hover, quaternion)
+    move_pose("pregrasp_target", pregrasp, quaternion)
+    move_pose("grasp_target", grasp_pos, quaternion)
+    close_gripper()  # noqa: F821
+    move_pose("lift_target", grasp_pos + np.array([0.0, 0.0, LIFT_CLEARANCE_M]), quaternion)
+    object_center = np.asarray(detection["geometry"]["center"], dtype=np.float64)
+    return object_center - grasp_pos
+
+
+def place_on_base(base_detection: dict[str, Any], target_side_m: float, center_minus_grasp: np.ndarray, quaternion: np.ndarray) -> None:  # overrides the base solver's
+    base_top_z = float(base_detection["geometry"]["top_z"])
+    base_center_xy = np.asarray(base_detection["geometry"]["center"][:2], dtype=np.float64)
+    desired_target_center = np.array([base_center_xy[0], base_center_xy[1], base_top_z + 0.5 * target_side_m + RELEASE_CLEARANCE_M])
+    desired_grasp_position = desired_target_center - np.asarray(center_minus_grasp, dtype=np.float64)
+    preplace = desired_grasp_position + np.array([0.0, 0.0, 0.10])
+    choose_twin(desired_grasp_position, quaternion, "place_plan")
+    move_pose("preplace_target", preplace, quaternion)
+    move_pose("place_target", desired_grasp_position, quaternion)
+    # Two open commands (60 steps): the 5 cm cube needs the fingers fully clear before the
+    # hand rises, or it is dragged up and dropped onto the tower.
+    open_gripper()  # noqa: F821
+    open_gripper()  # noqa: F821
+    move_pose("retract_target", preplace, quaternion)
+    record("place_target_command", desired_center=desired_target_center)
+
+
 def look_away(table_height: float, quaternion: np.ndarray) -> None:
     move_pose(
         "look_pose",
@@ -190,6 +266,8 @@ def perceive_blobs(phase: str) -> dict[str, Any]:
     if int(finite.sum()) < 1000:
         raise RuntimeError("insufficient finite depth points to estimate table")
     table_height = estimate_table_height(flat_points[finite])
+    global TABLE_HEIGHT_M
+    TABLE_HEIGHT_M = table_height
     fg_mask = workspace_foreground_mask(points_base, valid, table_height)
 
     blobs: list[dict[str, Any]] = []
@@ -348,6 +426,8 @@ def perceive_coloured_cubes(phase: str, names: list[str]) -> dict[str, Any]:
     if int(finite.sum()) < 1000:
         raise RuntimeError("insufficient finite depth points to estimate table")
     table_height = estimate_table_height(flat_points[finite])
+    global TABLE_HEIGHT_M
+    TABLE_HEIGHT_M = table_height
 
     cubes: dict[str, dict[str, Any]] = {}
     for name in names:
@@ -402,11 +482,50 @@ def resting_base(center_xy: np.ndarray, top_above_table_m: float, table_height: 
     return {"geometry": {"center": np.array([center_xy[0], center_xy[1], table_height]), "top_z": table_height + top_above_table_m + PLACE_DROP_M - RELEASE_CLEARANCE_M}}
 
 
+# The hand is ~0.2 m wide along its closing axis and its body sits ~0.07 m above the TCP, so
+# grasping the 4 cm cubeA next to the finished 9 cm tower hits the tower whatever the yaw.
+# If cubeA starts closer than this to cubeC (where the tower will stand), it is first moved
+# to a clear spot (one extra pick-and-place, well inside the step budget).
+CLEAR_OF_TOWER_M = 0.11
+RELOCATE_OFFSET_M = 0.16
+RELOCATE_X_RANGE = (0.38, 0.72)
+RELOCATE_Y_RANGE = (-0.28, 0.28)
+
+
+def relocation_spot(cube_a_xy: np.ndarray, cube_b_xy: np.ndarray, cube_c_xy: np.ndarray) -> np.ndarray:
+    """A reachable spot RELOCATE_OFFSET_M from cubeC, as far from both other cubes as possible."""
+    best = None
+    for angle in np.linspace(0.0, 2 * math.pi, 16, endpoint=False):
+        spot = cube_c_xy + RELOCATE_OFFSET_M * np.array([math.cos(angle), math.sin(angle)])
+        if not (RELOCATE_X_RANGE[0] < spot[0] < RELOCATE_X_RANGE[1] and RELOCATE_Y_RANGE[0] < spot[1] < RELOCATE_Y_RANGE[1]):
+            continue
+        score = min(float(np.linalg.norm(spot - cube_b_xy)), float(np.linalg.norm(spot - cube_c_xy)) + 0.05)
+        if best is None or score > best[0]:
+            best = (score, spot)
+    return best[1] if best is not None else cube_a_xy + np.array([-RELOCATE_OFFSET_M, 0.0])
+
+
+def relocate_cube_a(initial: dict[str, Any]) -> None:
+    table_height = initial["table_height"]
+    cube_a, cube_b, cube_c = (initial["cubes"][name] for name in ("cubeA", "cubeB", "cubeC"))
+    spot = relocation_spot(cube_a["center_xy"], cube_b["center_xy"], cube_c["center_xy"])
+    record("relocate_cube_a", from_xy=cube_a["center_xy"], to_xy=spot, distance_to_cube_c=float(np.linalg.norm(cube_a["center_xy"] - cube_c["center_xy"])))
+    grasp_a = square_top_down_grasp(
+        cube_a["geometry"], CUBE_A_SIDE_M, obstacles_xy=[cube_b["center_xy"], cube_c["center_xy"]], place_xy=spot,
+        place_obstacles_xy=[cube_b["center_xy"], cube_c["center_xy"]], grasp_z=table_height + 0.5 * CUBE_A_SIDE_M,
+    )
+    offset_a = pick_object(cube_a, grasp_a)
+    place_on_base(resting_base(spot, 0.0, table_height), CUBE_A_SIDE_M, offset_a, np.asarray(grasp_a["quaternion"], dtype=np.float64))
+    cube_a["center_xy"] = np.asarray(spot, dtype=np.float64)
+
+
 def stack_colour_stage_1(initial: dict[str, Any]) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
     """cubeB onto cubeC from the colour perception. Returns (grasp_b, cubeA xy, cubeC xy)."""
     table_height = initial["table_height"]
     cube_a, cube_b, cube_c = (initial["cubes"][name] for name in ("cubeA", "cubeB", "cubeC"))
     save_detection_overlay("initial", initial["rgb"], [cube_b, cube_c])
+    if float(np.linalg.norm(cube_a["center_xy"] - cube_c["center_xy"])) < CLEAR_OF_TOWER_M:
+        relocate_cube_a(initial)
     grasp_b = square_top_down_grasp(
         cube_b["geometry"], CUBE_B_SIDE_M,
         obstacles_xy=[cube_a["center_xy"], cube_c["center_xy"]], place_xy=cube_c["center_xy"], place_obstacles_xy=[cube_a["center_xy"]],

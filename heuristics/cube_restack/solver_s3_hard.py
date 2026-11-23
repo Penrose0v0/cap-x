@@ -110,6 +110,58 @@ def square_top_down_grasp(
     return grasp
 
 
+# See cube_stack/solver_s3_hard.py: use whichever 180-deg twin of a pose the IK solves clear
+# of the joint limits, chosen at the grasp / place pose and kept through the descent.
+GRIPPER_TWIN_INDEX = 0
+MIN_IK_MARGIN_RAD = 0.16
+TWIN_SWITCH_LABELS = ("hover", "pregrasp", "preplace", "look", "lift", "retract")
+
+
+def choose_twin(position: np.ndarray, quaternion: np.ndarray, label: str) -> None:
+    global GRIPPER_TWIN_INDEX
+    _, index, margin = solve_ik_symmetric(solve_ik, position, quaternion, preferred=GRIPPER_TWIN_INDEX, min_margin=MIN_IK_MARGIN_RAD)  # noqa: F821
+    if index != GRIPPER_TWIN_INDEX:
+        record("gripper_twin_switch", label=label, twin=index, margin=margin)
+    GRIPPER_TWIN_INDEX = index
+
+
+def move_pose(label: str, position: np.ndarray, quaternion: np.ndarray) -> None:  # overrides the base solver's
+    global GRIPPER_TWIN_INDEX
+    target_position = np.asarray(position, dtype=np.float64).reshape(3)
+    target_quaternion = np.asarray(quaternion, dtype=np.float64).reshape(4)
+    if label.startswith(TWIN_SWITCH_LABELS):
+        joints, index, margin = solve_ik_symmetric(solve_ik, target_position, target_quaternion, preferred=GRIPPER_TWIN_INDEX, min_margin=MIN_IK_MARGIN_RAD)  # noqa: F821
+        if index != GRIPPER_TWIN_INDEX:
+            record("gripper_twin_switch", label=label, twin=index, margin=margin)
+            GRIPPER_TWIN_INDEX = index
+    else:
+        index = GRIPPER_TWIN_INDEX
+        quaternion_used = target_quaternion if index == 0 else quaternion_wxyz_flipped(target_quaternion)
+        joints = np.asarray(solve_ik(target_position, quaternion_used), dtype=np.float64).reshape(7)  # noqa: F821
+        margin = franka_ik_margin(joints)
+    record("motion", label=label, position=target_position, quaternion=target_quaternion, twin=index, ik_margin=margin)
+    move_to_joints(joints)  # noqa: F821
+
+
+HOVER_ABOVE_TABLE_M = 0.25  # first waypoint of a pick: the joint-space move from the look pose to a low pregrasp can sweep through the tower
+TABLE_HEIGHT_M = -0.12  # set in main from the first perception
+
+
+def pick_cube(perception: dict[str, Any], grasp: dict[str, Any]) -> np.ndarray:  # overrides the base solver's
+    position = np.asarray(grasp["position"], dtype=np.float64)
+    quaternion = np.asarray(grasp["quaternion"], dtype=np.float64)
+    approach_axis = np.asarray(grasp["approach_axis"], dtype=np.float64)
+    pregrasp = position - APPROACH_DISTANCE_M * approach_axis
+    hover = np.array([position[0], position[1], TABLE_HEIGHT_M + HOVER_ABOVE_TABLE_M])
+    open_gripper()  # noqa: F821
+    move_pose(f"hover_{perception['colour']}", hover, quaternion)
+    move_pose(f"pregrasp_{perception['colour']}", pregrasp, quaternion)
+    move_pose(f"grasp_{perception['colour']}", position, quaternion)
+    close_gripper()  # noqa: F821
+    move_pose(f"lift_{perception['colour']}", position + np.array([0.0, 0.0, LIFT_DISTANCE_M]), quaternion)
+    return np.asarray(perception["center"], dtype=np.float64) - position
+
+
 def look_away(table_height: float) -> None:
     move_pose(
         "look_pose",
@@ -139,9 +191,11 @@ def move_cube_onto(colour: str, base_colour: str, phase: str) -> dict[str, Any]:
     grasp = square_top_down_grasp(
         moving, obstacles_xy=[base_cube["center"][:2]], place_xy=base_cube["center"][:2], place_obstacles_xy=left_behind
     )
+    choose_twin(np.asarray(grasp["position"]), np.asarray(grasp["quaternion"]), f"grasp_plan_{colour}")
     offset = pick_cube(moving, grasp)
     target = center_on_top_of(base_cube)
     record("stack_target", cube=colour, base=base_colour, center=target)
+    choose_twin(target - offset, np.asarray(grasp["quaternion"]), f"place_plan_{colour}")
     place_cube(colour, target, offset, np.asarray(grasp["quaternion"]))
     return {"grasp_source": grasp["source"], "commanded_center": target}
 
@@ -159,6 +213,8 @@ def main() -> None:
         green_initial["observation"],
         fallback=float(green_initial["center"][2] - 1.5 * CUBE_SIDE_M),
     )
+    global TABLE_HEIGHT_M
+    TABLE_HEIGHT_M = table_height
     green_move = move_cube_onto("green", "blue", "initial")
     # Stage 2: the now exposed red onto green.
     look_away(table_height)

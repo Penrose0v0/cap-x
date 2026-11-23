@@ -130,6 +130,41 @@ def franka_ik_margin(joints: np.ndarray) -> float:
     return margin
 
 
+def quaternion_wxyz_flipped(quaternion_wxyz: np.ndarray) -> np.ndarray:
+    """The same gripper pose turned 180 deg about its approach (z) axis: identical for a
+    parallel gripper and for a part with 2-fold symmetry about that axis."""
+    rotation = Rotation.from_quat(np.asarray(quaternion_wxyz, dtype=np.float64)[[1, 2, 3, 0]]).as_matrix()
+    return matrix_to_quaternion_wxyz(rotation @ np.diag([-1.0, -1.0, 1.0]))
+
+
+def solve_ik_symmetric(
+    solve_ik_fn: Callable[..., Any],
+    position: np.ndarray,
+    quaternion_wxyz: np.ndarray,
+    preferred: int = 0,
+    min_margin: float = 0.10,
+    attempts: int = 2,
+) -> tuple[np.ndarray, int, float]:
+    """IK for ``position``/``quaternion_wxyz`` or its 180-deg twin, trying ``preferred``
+    first: the first answer clear of the joint limits (margin >= min_margin, not the
+    wrist-flipped branch), else the best-margin one. Returns (joints, twin index, margin)."""
+    candidates = [np.asarray(quaternion_wxyz, dtype=np.float64), quaternion_wxyz_flipped(quaternion_wxyz)]
+    best: tuple[np.ndarray, int, float] | None = None
+    for index in (preferred, 1 - preferred):
+        for _ in range(attempts):
+            joints = np.asarray(solve_ik_fn(np.asarray(position, dtype=np.float64), candidates[index]), dtype=np.float64).reshape(7)
+            if not np.isfinite(joints).all():
+                continue
+            margin = franka_ik_margin(joints)
+            if best is None or margin > best[2]:
+                best = (joints, index, margin)
+            if margin >= min_margin:
+                return joints, index, margin
+    if best is None:
+        raise RuntimeError(f"IK returned non-finite joints for {position}")
+    return best
+
+
 # Names the solvers used before these helpers were shared.
 _jsonable = _plain = to_jsonable
 _depth_2d = depth_2d
