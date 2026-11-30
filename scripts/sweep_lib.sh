@@ -139,14 +139,26 @@ sweep_print_plan() {
 # --- Background processes: everything started with setsid is its own process group, so
 # signalling -$pid also reaches any children it spawned (multiprocessing pools, uv wrappers).
 ALL_BG_PIDS=()
+# Shared vision/planning services this sweep started itself. They outlive the sweep by
+# default: a concurrent sweep that found them "already up" and reused them would otherwise
+# lose its perception mid-trial when the first sweep exits (2026-11-30: a heuristic sweep
+# took SAM3/GraspNet down under a running multi-turn LLM sweep). SWEEP_STOP_SERVICES=1
+# restores the old stop-everything behaviour.
+SHARED_SERVICE_PIDS=()
 sweep_cleanup() {
     echo ""
-    echo "=== Shutting down all background servers: ${ALL_BG_PIDS[*]} ==="
+    local -a pids=("${ALL_BG_PIDS[@]}")
+    if [ "${SWEEP_STOP_SERVICES:-0}" = "1" ]; then
+        pids+=("${SHARED_SERVICE_PIDS[@]}")
+    elif [ "${#SHARED_SERVICE_PIDS[@]}" -gt 0 ]; then
+        echo "=== Leaving shared services running (pids ${SHARED_SERVICE_PIDS[*]}); SWEEP_STOP_SERVICES=1 stops them ==="
+    fi
+    echo "=== Shutting down background servers: ${pids[*]} ==="
     local pid
-    for pid in "${ALL_BG_PIDS[@]}"; do kill -TERM -- "-${pid}" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do kill -TERM -- "-${pid}" 2>/dev/null || true; done
     sleep 2
-    for pid in "${ALL_BG_PIDS[@]}"; do kill -KILL -- "-${pid}" 2>/dev/null || true; done
-    for pid in "${ALL_BG_PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do kill -KILL -- "-${pid}" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
 }
 trap sweep_cleanup EXIT
 
@@ -171,7 +183,8 @@ wait_for_port() {
 
 # start_or_reuse_service <name> <port> <module> <logfile> [module args...]
 # Reuses a service already listening on the port (e.g. another sweep's), else starts it on
-# SHARED_SERVICES_GPU and waits for it.
+# SHARED_SERVICES_GPU and waits for it. Services started here are left running at exit
+# unless SWEEP_STOP_SERVICES=1 (see sweep_cleanup).
 start_or_reuse_service() {
     local name="$1" port="$2" module="$3" logfile="$4"
     shift 4
@@ -180,7 +193,7 @@ start_or_reuse_service() {
         return 0
     fi
     CUDA_VISIBLE_DEVICES=${SHARED_SERVICES_GPU} setsid .venv/bin/python -m "$module" "$@" > "$logfile" 2>&1 &
-    ALL_BG_PIDS+=("$!")
+    SHARED_SERVICE_PIDS+=("$!")
     wait_for_port "$name" "$port" "$!" "$logfile"
 }
 
