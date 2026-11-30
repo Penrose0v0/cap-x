@@ -10,6 +10,7 @@
 #   SWEEP_LOG_PREFIX      /tmp/<prefix>_<task>.log (and <prefix>_shared_<service>.log)
 #   SWEEP_SERVER_URL      chat/completions endpoint the run_batch workers query
 #   SWEEP_APIS_OVERRIDE   "" (yaml default), "S3", or an explicit API class name
+#   SWEEP_TASK_CONFIG_SUFFIX  "" (the task's *_variants.yaml) or e.g. "_multiturn" (its *_variants_multiturn.yaml)
 
 SINGLE_VARIANTS=(
     baseline
@@ -109,7 +110,17 @@ sweep_resolve_tasks() {
             echo "ERROR: unknown task '$t'. Choices: ${TASK_ORDER[*]}"
             exit 1
         fi
-        TASK_CONFIGS+=("${TASK_CONFIG_MAP[$t]}")
+        # SWEEP_TASK_CONFIG_SUFFIX="_multiturn" picks env_configs/<task>/..._variants_multiturn.yaml
+        # (the same variants yaml plus the multi-turn regenerate/finish prompt) where one exists.
+        task_yaml="${TASK_CONFIG_MAP[$t]}"
+        if [ -n "${SWEEP_TASK_CONFIG_SUFFIX:-}" ]; then
+            task_yaml="${task_yaml%.yaml}${SWEEP_TASK_CONFIG_SUFFIX}.yaml"
+            if [ ! -f "$task_yaml" ]; then
+                echo "ERROR: ${task_yaml} not found (SWEEP_TASK_CONFIG_SUFFIX=${SWEEP_TASK_CONFIG_SUFFIX})"
+                exit 1
+            fi
+        fi
+        TASK_CONFIGS+=("$task_yaml")
         TASK_NAMES+=("$t")
     done
 }
