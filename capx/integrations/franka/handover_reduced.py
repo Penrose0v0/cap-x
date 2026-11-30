@@ -1,6 +1,7 @@
 from typing import Any
 
 import numpy as np
+from capx.envs.simulators.variant_action_noise import perturb_target_position
 import PIL
 import viser.transforms as vtf
 from scipy.spatial.transform import Rotation as SciRotation
@@ -163,7 +164,7 @@ class FrankaHandoverApiReduced(ApiBase):
             >>> joints = solve_ik_arm0(target_pos, target_quat)
             >>> move_to_joints_arm0(joints)
         """
-        pos = np.asarray(position, dtype=np.float64).reshape(3)
+        pos = perturb_target_position(self._env, np.asarray(position, dtype=np.float64).reshape(3))
         quat_wxyz = np.asarray(quaternion_wxyz, dtype=np.float64).reshape(4)
         quat_xyzw = np.array(
             [quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]], dtype=np.float64
@@ -214,7 +215,7 @@ class FrankaHandoverApiReduced(ApiBase):
         # Step 1: Transform from robot0 base frame to world frame
         pose_arm0_base = vtf.SE3.from_rotation_and_translation(
             rotation=vtf.SO3(wxyz=quaternion_wxyz),
-            translation=position,
+            translation=perturb_target_position(self._env, position),
         )
         base0_transform = vtf.SE3(wxyz_xyz=self._env.base_link_wxyz_xyz_0)
         pose_world = base0_transform @ pose_arm0_base

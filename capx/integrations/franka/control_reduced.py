@@ -25,6 +25,7 @@ from capx.integrations.franka.common import (
     solve_ik_with_convergence,
     transform_pose_arm0_to_arm1,
 )
+from capx.envs.simulators.variant_action_noise import perturb_target_position
 from capx.integrations.vision.graspnet import init_contact_graspnet
 from capx.integrations.vision.molmo import init_molmo
 from capx.integrations.motion.pyroki import init_pyroki, init_pyroki_trajopt
@@ -466,7 +467,7 @@ class FrankaControlApiReduced(ApiBase):
         """
         pos_str = np.array2string(np.asarray(position), precision=4)
         self._log_step("IK Solver", f"Solving IK for target position {pos_str} …")
-        pos = np.asarray(position, dtype=np.float64).reshape(3)
+        pos = perturb_target_position(self._env, np.asarray(position, dtype=np.float64).reshape(3))
         quat_wxyz = np.asarray(quaternion_wxyz, dtype=np.float64).reshape(4)
         offset_pos = apply_tcp_offset(pos, quat_wxyz, self._TCP_OFFSET)
 
@@ -642,7 +643,7 @@ class FrankaControlApiReduced(ApiBase):
 
     def solve_ik_arm0(self, position: np.ndarray, quaternion_wxyz: np.ndarray) -> np.ndarray:
         """Solve inverse kinematics for the panda_hand link for Arm 0 (robot0)."""
-        pos = np.asarray(position, dtype=np.float64).reshape(3)
+        pos = perturb_target_position(self._env, np.asarray(position, dtype=np.float64).reshape(3))
         quat_wxyz = np.asarray(quaternion_wxyz, dtype=np.float64).reshape(4)
         offset_pos = apply_tcp_offset(pos, quat_wxyz, self._TCP_OFFSET)
 
@@ -657,7 +658,7 @@ class FrankaControlApiReduced(ApiBase):
             raise RuntimeError("Environment does not support Arm 1 control")
 
         pos_arm1, quat_wxyz_arm1 = transform_pose_arm0_to_arm1(
-            position, quaternion_wxyz, self._env
+            perturb_target_position(self._env, position), quaternion_wxyz, self._env
         )
         offset_pos = apply_tcp_offset(pos_arm1, quat_wxyz_arm1, self._TCP_OFFSET)
 

@@ -3,6 +3,7 @@ import time
 from typing import Any
 
 import numpy as np
+from capx.envs.simulators.variant_action_noise import perturb_target_position
 import open3d as o3d
 import viser.transforms as vtf
 from PIL import Image, ImageDraw
@@ -430,7 +431,7 @@ class FrankaControlApi(ApiBase):
         approach_info = f" (z_approach={z_approach:.3f})" if z_approach != 0.0 else ""
         self._log_step("goto_pose", f"Moving to position {pos_str}{approach_info} …")
 
-        pos = np.asarray(position, dtype=np.float64).reshape(3)
+        pos = perturb_target_position(self._env, np.asarray(position, dtype=np.float64).reshape(3))
         quat_wxyz = np.asarray(quaternion_wxyz, dtype=np.float64).reshape(4)
         # Align with legacy env: apply TCP offset in end-effector frame
         quat_xyzw = np.array(

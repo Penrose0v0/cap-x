@@ -41,6 +41,7 @@ from capx.envs.simulators.variant_camera import (
     apply_camera_orbit,
     capture_camera_reference,
 )
+from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
 from capx.envs.simulators.variants_common import VariantMixin
 from capx.utils.camera_utils import obs_get_rgb
 from capx.utils.depth_utils import depth_color_to_pointcloud
@@ -125,6 +126,7 @@ VARIATIONS: dict[str, dict[str, Any]] = {
 
 
 VARIATIONS.update(CAMERA_ORBIT_PRESETS)
+VARIATIONS.update(ACTION_NOISE_PRESETS)
 
 
 class TwoArmHandoverVariants(VariantMixin, TwoArmHandover):

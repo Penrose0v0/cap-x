@@ -50,6 +50,7 @@ from robosuite.utils.transform_utils import quat_multiply
 
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
+from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
 from capx.envs.simulators.variants_common import VariantMixin
 
 
@@ -291,6 +292,7 @@ VARIATIONS: dict[str, dict[str, Any]] = {
 
 
 VARIATIONS.update(CAMERA_ORBIT_PRESETS)
+VARIATIONS.update(ACTION_NOISE_PRESETS)
 
 
 class RestackVariants(VariantMixin, Stack):

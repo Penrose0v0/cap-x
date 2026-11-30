@@ -33,6 +33,7 @@ from robosuite.utils.placement_samplers import UniformRandomSampler
 
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
+from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
 from capx.envs.simulators.variants_common import VariantMixin
 
 # Object classes usable as a visually-similar swap for the lift cube, or as task-irrelevant
@@ -88,6 +89,7 @@ VARIATIONS: dict[str, dict[str, Any]] = {
 
 
 VARIATIONS.update(CAMERA_ORBIT_PRESETS)
+VARIATIONS.update(ACTION_NOISE_PRESETS)
 
 
 class LiftVariants(VariantMixin, Lift):

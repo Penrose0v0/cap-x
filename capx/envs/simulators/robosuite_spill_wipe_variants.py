@@ -34,6 +34,7 @@ from robosuite.utils.mjcf_utils import array_to_string, find_elements
 
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
+from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
 from capx.envs.simulators.variants_common import VariantMixin
 
 # Wipe has no discrete graspable/target object the way Stack has cubeA/cubeB -- the "target"
@@ -90,6 +91,7 @@ VARIATIONS: dict[str, dict[str, Any]] = {
 
 
 VARIATIONS.update(CAMERA_ORBIT_PRESETS)
+VARIATIONS.update(ACTION_NOISE_PRESETS)
 
 
 class WipeVariants(VariantMixin, Wipe):
