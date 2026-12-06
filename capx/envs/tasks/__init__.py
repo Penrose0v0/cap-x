@@ -9,6 +9,7 @@ from .base import (
     register_exec_env,
 )
 from .franka.franka_cube_restack import FrankaRestackCodeEnv
+from .franka.franka_cube_unstack import FrankaUnstackCodeEnv
 from .franka.franka_lift import FrankaLiftCodeEnv
 from .franka.franka_nut_assembly import FrankaNutAssemblyCodeEnv
 from .franka.franka_pick_place import FrankaPickPlaceCodeEnv
@@ -164,6 +165,14 @@ register_config(
     CodeExecEnvConfig(
         low_level="franka_robosuite_cubes_restack_low_level",
         apis=["FrankaControlPrivilegedApi"],
+    ),
+)
+register_exec_env("franka_unstack_code_env", FrankaUnstackCodeEnv)
+register_config(
+    "franka_unstack_code_env",
+    CodeExecEnvConfig(
+        low_level="franka_robosuite_cubes_unstack_variants_low_level",
+        apis=["FrankaControlApi"],
     ),
 )
 

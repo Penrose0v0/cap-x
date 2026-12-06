@@ -1,0 +1,49 @@
+# Usage: uv run capx/envs/launch.py --config-path env_configs/cube_unstack/franka_robosuite_cube_unstack_variants.yaml
+#
+# cube_unstack: reverse of cube_stack (UnstackVariants, see
+# capx/envs/simulators/robosuite_cubes_unstack_variants.py). The green cube starts stacked on
+# the red cube; success = both cubes resting on the table, apart (>= 5 cm, not touching),
+# neither held, red cube within 3 cm of where it spawned.
+#
+# Presets (low_level.variation): every cube_restack preset except stack_3_cubes --
+#   baseline, color_shift_mild, color_shift_strong, object_position_shift,
+#   robot_position_shift, lighting_bright, lighting_dim, distractor_object,
+#   target_object_swap, language_paraphrase, compound_hard, camera orbits, action_noise_*,
+#   action_bias_* -- plus the difficulty preset unstack_3_cubes (red/green/blue tower).
+# No `prompt:` here: FrankaUnstackCodeEnv's own prompt is right for baseline, and the sweep's
+# yaml patcher sets the corrected text for presets that need one (variant_prompts.py).
+
+env:
+  _target_: capx.envs.tasks.franka.franka_cube_unstack.FrankaUnstackCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level:
+      _target_: capx.envs.simulators.robosuite_cubes_unstack_variants.FrankaRobosuiteCubesUnstackVariantsLowLevel
+      privileged: false
+      enable_render: true
+      variation: baseline
+    privileged: false
+    apis:
+      - FrankaControlApi
+
+api_servers:
+  - _target_: capx.serving.launch_sam3_server.main
+    device: cuda
+    port: 8114
+    host: 127.0.0.1
+
+  - _target_: capx.serving.launch_contact_graspnet_server.main
+    port: 8115
+    host: 127.0.0.1
+
+  - _target_: capx.serving.launch_pyroki_server.main
+    port: 8116
+    host: 127.0.0.1
+    robot: panda_description
+    target_link: panda_hand
+
+record_video: true
+output_dir: ./outputs/franka_robosuite_cube_unstack_variants
+
+trials: 100
+num_workers: 12

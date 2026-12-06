@@ -72,6 +72,7 @@ DIFFICULTY_PRESETS: dict[str, str] = {
     "cube_lifting": "lift_higher",
     "cube_stack": "stack_3_cubes",
     "cube_restack": "stack_3_cubes",
+    "cube_unstack": "unstack_3_cubes",
     "nut_assembly": "both_nuts",
     "spill_wipe": "harder_spill",
     "two_arm_handover": "harder_handover",

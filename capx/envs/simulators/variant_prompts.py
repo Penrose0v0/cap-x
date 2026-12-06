@@ -63,6 +63,7 @@ double-transforming or silently missing a match.
 from __future__ import annotations
 
 from capx.envs.tasks.franka.franka_cube_restack import PROMPT as _CUBE_RESTACK_PROMPT
+from capx.envs.tasks.franka.franka_cube_unstack import PROMPT as _CUBE_UNSTACK_PROMPT
 from capx.envs.tasks.franka.franka_lift import PROMPT as _CUBE_LIFTING_PROMPT
 from capx.envs.tasks.franka.franka_nut_assembly import PROMPT as _NUT_ASSEMBLY_PROMPT
 from capx.envs.tasks.franka.franka_pick_place import PROMPT as _CUBE_STACK_PROMPT
@@ -72,6 +73,7 @@ from capx.envs.tasks.franka.two_arm_handover import PROMPT as _TWO_ARM_HANDOVER_
 TASK_PROMPTS: dict[str, str] = {
     "cube_stack": _CUBE_STACK_PROMPT,
     "cube_restack": _CUBE_RESTACK_PROMPT,
+    "cube_unstack": _CUBE_UNSTACK_PROMPT,
     "cube_lifting": _CUBE_LIFTING_PROMPT,
     "nut_assembly": _NUT_ASSEMBLY_PROMPT,
     "spill_wipe": _SPILL_WIPE_PROMPT,
@@ -92,6 +94,36 @@ _RESTACK_COLOR_FIX: list[tuple[str, str]] = [
     ("green cube", "larger cube"),
 ]
 _RESTACK_SHAPE_FIX: list[tuple[str, str]] = [("smaller cube", "smaller object")]
+
+# cube_unstack: both cubes are the same size, so a tint falls back to position words
+# (top/bottom) instead of restack's smaller/larger. The 3-cube tower rewrites the Goal line
+# in position words with colours only in a parenthetical, which the colour fix drops; the
+# fixes are applied in the order of TASK_PROMPT_FIXES["cube_unstack"] (tower, colour, shape).
+_UNSTACK_GOAL = (
+    "Goal: The green cube is stacked on top of the red cube. Take the green cube off the red "
+    "cube and gently put it down on the table, clear of the red cube, then open the gripper. "
+    "Leave the red cube where it is. Nothing should be dropped from a height."
+)
+_UNSTACK_TOWER_GOAL = (
+    "Goal: Three cubes are stacked in a tower (red at the bottom, green in the middle, blue on "
+    "top). Take the tower apart: lift the top cube off and gently put it down on the table, then "
+    "do the same with the middle cube, so that all three cubes end up resting on the table apart "
+    "from each other. Open the gripper at the end. Leave the bottom cube where it is. Nothing "
+    "should be dropped from a height."
+)
+_UNSTACK_TOWER_FIX: list[tuple[str, str]] = [(_UNSTACK_GOAL, _UNSTACK_TOWER_GOAL)]
+_UNSTACK_COLOR_FIX: list[tuple[str, str]] = [
+    (" (red at the bottom, green in the middle, blue on top)", ""),
+    ("green cube", "top cube"),
+    ("red cube", "bottom cube"),
+]
+_UNSTACK_SHAPE_FIX: list[tuple[str, str]] = [
+    ("red cube", "red cylinder"),
+    ("bottom cube", "bottom cylinder"),
+    (" (red at the bottom,", " (a red cylinder at the bottom,"),
+    ("Three cubes are stacked", "Three blocks are stacked"),
+    ("all three cubes", "all three blocks"),
+]
 
 _LIFT_COLOR_FIX: list[tuple[str, str]] = [("red ", "")]
 _LIFT_SHAPE_FIX: list[tuple[str, str]] = [("cube", "object")]
@@ -118,6 +150,13 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "color_shift_strong": _RESTACK_COLOR_FIX,
         "compound_hard": _RESTACK_COLOR_FIX,
         "target_object_swap": _RESTACK_COLOR_FIX + _RESTACK_SHAPE_FIX,
+    },
+    "cube_unstack": {
+        "unstack_3_cubes": _UNSTACK_TOWER_FIX,
+        "color_shift_mild": _UNSTACK_COLOR_FIX,
+        "color_shift_strong": _UNSTACK_COLOR_FIX,
+        "compound_hard": _UNSTACK_COLOR_FIX,
+        "target_object_swap": _UNSTACK_SHAPE_FIX,
     },
     "cube_lifting": {
         "color_shift_mild": _LIFT_COLOR_FIX,
@@ -155,7 +194,9 @@ def resolve_prompt(task: str, variation: str | list[str]) -> str | None:
 
     names = [variation] if isinstance(variation, str) else list(variation)
     fixes = TASK_PROMPT_FIXES[task]
-    active_fixes = [fixes[n] for n in names if n in fixes]
+    # Table order, not preset-list order: cube_unstack's tower fix rewrites the Goal line
+    # the colour/shape fixes then edit. Every other task's fixes are order-independent.
+    active_fixes = [fixes[n] for n in fixes if n in names]
     if not active_fixes:
         return None
 

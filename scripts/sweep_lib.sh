@@ -70,6 +70,8 @@ PAIRWISE_VARIANTS=(
 declare -A TASK_CONFIG_MAP=(
     [cube_stack]="env_configs/cube_stack/franka_robosuite_cube_stack_variants.yaml"
     [cube_restack]="env_configs/cube_restack/franka_robosuite_cube_restack_variants.yaml"
+    # Reverse task (2026-12): explicit only, kept out of TASK_ORDER so "all" sweeps stay as they were.
+    [cube_unstack]="env_configs/cube_unstack/franka_robosuite_cube_unstack_variants.yaml"
     [cube_lifting]="env_configs/cube_lifting/franka_robosuite_cube_lifting_variants.yaml"
     [nut_assembly]="env_configs/nut_assembly/franka_robosuite_nut_assembly_variants.yaml"
     [spill_wipe]="env_configs/spill_wipe/franka_robosuite_spill_wipe_variants.yaml"

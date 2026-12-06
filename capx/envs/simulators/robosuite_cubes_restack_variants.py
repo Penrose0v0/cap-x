@@ -530,6 +530,9 @@ class FrankaRobosuiteCubesRestackVariantsLowLevel(RobosuiteBaseEnv):
     """
 
     _SUBSAMPLE_RATE = 5
+    # The robosuite env class built in __init__; the cube_unstack wrapper
+    # (robosuite_cubes_unstack_variants.py) swaps in its own subclass of RestackVariants.
+    VARIANTS_ENV_CLS: type[RestackVariants] = RestackVariants
 
     def __init__(
         self,
@@ -575,7 +578,7 @@ class FrankaRobosuiteCubesRestackVariantsLowLevel(RobosuiteBaseEnv):
         if privileged:
             if not enable_render:
                 self.render_camera_names = []
-                self.robosuite_env = RestackVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     use_camera_obs=False,
                     has_renderer=False,
                     has_offscreen_renderer=False,
@@ -586,7 +589,7 @@ class FrankaRobosuiteCubesRestackVariantsLowLevel(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
             else:
-                self.robosuite_env = RestackVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     has_renderer=False,
                     has_offscreen_renderer=True,
                     camera_names=self.render_camera_names,
@@ -597,7 +600,7 @@ class FrankaRobosuiteCubesRestackVariantsLowLevel(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
         else:
-            self.robosuite_env = RestackVariants(
+            self.robosuite_env = self.VARIANTS_ENV_CLS(
                 has_renderer=True,
                 has_offscreen_renderer=True,
                 camera_names=self.render_camera_names,
