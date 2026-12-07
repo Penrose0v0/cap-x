@@ -72,18 +72,6 @@ the top is gone), so tower cube heights come from the table plane plus the known
 and a descent whose IK lands on the wrist-flipped branch is re-solved with the 180-degree
 twin, since the twisting arm otherwise tumbles the held cube.
 
-## Reverse tasks for the other benchmark tasks (plan)
+## Reverse tasks for the other benchmark tasks
 
-| Task | Reverse task | What it needs | Effort |
-|---|---|---|---|
-| cube_stack | cube_unstack (this document) | Done | - |
-| cube_restack | Already "unstack, then restack the other way round"; its reverse is itself with the colours swapped | Nothing new | low value |
-| nut_assembly | Disassembly: pull the nut off the peg and put it on the table | Spawn the nut on the peg (set its pose at reset); success = nut clear of the peg and resting on the table | medium |
-| cube_lifting | Put down: start with the cube in the gripper in the air, set it down gently | A shared "start with an object in hand" reset | medium |
-| two_arm_handover | Hand back: arm1 holds the hammer and hands it back to arm0 | The same in-hand reset | medium |
-| two_arm_lift | Coordinated put-down of the lifted pot | In-hand reset for both arms at once | high |
-| spill_wipe | No physical reverse. Possible stand-ins: spread a "spill" over a marked region, or return the sponge | Needs its own definition | open |
-
-Recommended order: cube_unstack (done), then nut disassembly (object-pose reset only), then
-decide whether the shared in-hand reset is worth building, since it unlocks three tasks at
-once.
+All implemented 2026-12-07; see docs/reverse-tasks.md.

@@ -454,6 +454,9 @@ class RobosuiteHandoverVariantsEnv(RobosuiteBaseEnv):
     """
 
     _SUBSAMPLE_RATE = 1
+    # The robosuite env class built in __init__; the two_arm_handback wrapper
+    # (robosuite_handback_variants.py) swaps in its own subclass of TwoArmHandoverVariants.
+    VARIANTS_ENV_CLS: type[TwoArmHandoverVariants] = TwoArmHandoverVariants
 
     def __init__(
         self,
@@ -503,7 +506,7 @@ class RobosuiteHandoverVariantsEnv(RobosuiteBaseEnv):
         if privileged:
             if not enable_render:
                 self.render_camera_names = []
-                self.robosuite_env = TwoArmHandoverVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     use_camera_obs=False,
                     has_renderer=False,
                     has_offscreen_renderer=False,
@@ -514,7 +517,7 @@ class RobosuiteHandoverVariantsEnv(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
             else:
-                self.robosuite_env = TwoArmHandoverVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     has_renderer=False,
                     has_offscreen_renderer=True,
                     camera_names=self.render_camera_names,
@@ -526,7 +529,7 @@ class RobosuiteHandoverVariantsEnv(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
         else:
-            self.robosuite_env = TwoArmHandoverVariants(
+            self.robosuite_env = self.VARIANTS_ENV_CLS(
                 has_renderer=True,
                 has_offscreen_renderer=True,
                 camera_names=self.render_camera_names,

@@ -73,7 +73,9 @@ DIFFICULTY_PRESETS: dict[str, str] = {
     "cube_stack": "stack_3_cubes",
     "cube_restack": "stack_3_cubes",
     "cube_unstack": "unstack_3_cubes",
+    "cube_putdown": "putdown_target_zone",
     "nut_assembly": "both_nuts",
+    "nut_disassembly": "both_nuts",
     "spill_wipe": "harder_spill",
     "two_arm_handover": "harder_handover",
     "two_arm_lift": "harder_lift",
@@ -82,8 +84,11 @@ DIFFICULTY_PRESETS: dict[str, str] = {
 # Each task's reduced low-level API class (the S3 tier the hard-coded heuristics/ solvers use).
 S3_API_CLASSES: dict[str, str] = {
     "spill_wipe": "FrankaControlSpillWipeApiReduced",
+    "spill_spread": "FrankaControlSpillWipeApiReduced",
     "two_arm_handover": "FrankaHandoverApiReduced",
+    "two_arm_handback": "FrankaHandoverApiReduced",
     "two_arm_lift": "FrankaControlApiReducedBimanual",
+    "two_arm_putdown": "FrankaControlApiReducedBimanual",
 }
 S3_API_DEFAULT = "FrankaControlApiReduced"
 

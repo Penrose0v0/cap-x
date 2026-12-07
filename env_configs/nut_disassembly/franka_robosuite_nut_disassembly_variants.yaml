@@ -1,0 +1,53 @@
+# Usage: uv run capx/envs/launch.py --config-path env_configs/nut_disassembly/franka_robosuite_nut_disassembly_variants.yaml
+#
+# nut_disassembly: reverse of nut_assembly (NutDisassemblyVariants, see
+# capx/envs/simulators/robosuite_nut_disassembly_variants.py). The square nut starts seated on
+# the square peg; success = nut off the peg (>= 10 cm from it, not touching it), resting flat on
+# the table (tilt <= 10 deg), not held or touched by the robot, gripper >= 8 cm away, never
+# dropped from more than 2 cm or moving faster than 0.5 m/s while free of the robot.
+#
+# Presets (low_level.variation): every nut_assembly preset -- baseline, color_shift_mild,
+#   color_shift_strong, object_position_shift (moves the peg with the nut on it),
+#   robot_position_shift, lighting_bright, lighting_dim, distractor_object (round nut on the
+#   table; must not be pushed > 3 cm), target_object_swap (round nut on the round peg),
+#   language_paraphrase, compound_hard, camera orbits, action_noise_*, action_bias_* -- and the
+#   difficulty preset both_nuts (both nuts start on their pegs, both must come off).
+# Same low-level settings as the nut_assembly variants yaml. No `prompt:` here (unlike the nut_assembly
+# variants yaml, whose prompt is the colour-fixed one): FrankaNutDisassemblyCodeEnv's own prompt is
+# right for baseline, and the sweep's yaml patcher sets the corrected text for presets that need
+# one (variant_prompts.py).
+
+env:
+  _target_: capx.envs.tasks.franka.franka_nut_disassembly.FrankaNutDisassemblyCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level:
+      _target_: capx.envs.simulators.robosuite_nut_disassembly_variants.FrankaRobosuiteNutDisassemblyVariantsLowLevel
+      privileged: true
+      enable_render: true
+      variation: baseline
+    privileged: true
+    apis:
+      - FrankaControlApi
+
+api_servers:
+  - _target_: capx.serving.launch_sam3_server.main
+    device: cuda
+    port: 8114
+    host: 127.0.0.1
+
+  - _target_: capx.serving.launch_contact_graspnet_server.main
+    port: 8115
+    host: 127.0.0.1
+
+  - _target_: capx.serving.launch_pyroki_server.main
+    port: 8116
+    host: 127.0.0.1
+    robot: panda_description
+    target_link: panda_hand
+
+record_video: true
+output_dir: ./outputs/franka_robosuite_nut_disassembly_variants
+
+trials: 100
+num_workers: 12

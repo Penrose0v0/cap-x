@@ -1,0 +1,80 @@
+# Usage: uv run capx/envs/launch.py --config-path env_configs/nut_disassembly/franka_robosuite_nut_disassembly_variants_multiturn.yaml
+#
+# nut_disassembly: reverse of nut_assembly (NutDisassemblyVariants, see
+# capx/envs/simulators/robosuite_nut_disassembly_variants.py). The square nut starts seated on
+# the square peg; success = nut off the peg (>= 10 cm from it, not touching it), resting flat on
+# the table (tilt <= 10 deg), not held or touched by the robot, gripper >= 8 cm away, never
+# dropped from more than 2 cm or moving faster than 0.5 m/s while free of the robot.
+#
+# Presets (low_level.variation): every nut_assembly preset -- baseline, color_shift_mild,
+#   color_shift_strong, object_position_shift (moves the peg with the nut on it),
+#   robot_position_shift, lighting_bright, lighting_dim, distractor_object (round nut on the
+#   table; must not be pushed > 3 cm), target_object_swap (round nut on the round peg),
+#   language_paraphrase, compound_hard, camera orbits, action_noise_*, action_bias_* -- and the
+#   difficulty preset both_nuts (both nuts start on their pegs, both must come off).
+# Same low-level settings as the nut_assembly variants yaml. The prompt below is the class prompt
+# plus the multi-turn hint; presets with a prompt fix replace `prompt` wholesale in the sweep's
+# yaml patcher, so the hint is only present for presets without one.
+
+env:
+  _target_: capx.envs.tasks.franka.franka_nut_disassembly.FrankaNutDisassemblyCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level:
+      _target_: capx.envs.simulators.robosuite_nut_disassembly_variants.FrankaRobosuiteNutDisassemblyVariantsLowLevel
+      privileged: true
+      enable_render: true
+      variation: baseline
+    privileged: true
+    apis:
+      - FrankaControlApi
+    prompt: |
+      You are controlling a Franka Emika robot with API described below.
+      Goal: The `brown square nut` is seated on the `square peg`: the peg sticks up through the nut's hole and the nut rests on the table around it. Take the brown square nut off the square peg: grasp it, lift it straight up until it is clear above the top of the peg, then gently put it down flat on the table at least 15 cm away from the peg, open the gripper and move the gripper away from the nut. Nothing should be dropped from a height.
+      Note that you would grasp the nut by its handle. You can try language query `extruded handle of the brown square nut` to get a good grasp at the handle.
+      The brown square nut and the extruded handle of the brown square nut are part of the same rigid body.
+      The grasp pose query for 'extruded handle of the brown square nut' returns an end-effector pose expressed in world frame, located on the handle region.
+      You may write python code comments for reasoning but ONLY write the executable Python code and do not write it in code fences.
+      The functions (APIs) below are already imported to the environment.
+      If you want to use numpy, or scipy for spatial transformations, you need to import it explicitly.
+      After this code executes, you will receive the current console stdout and stderr (any errors or print statements made in the code). You will then have the chance to write new code to query the environment state and/or complete the task.
+    multi_turn_prompt: |
+      The following code blocks were just executed:
+      ```python
+      {executed_code}
+      ```
+      The current console stdout is:
+      ```
+      {console_stdout}
+      ```
+      The current console stderr is:
+      ```
+      {console_stderr}
+      ```
+      If there were no errors during compilation or execution, the console stderr will be empty. If there were errors, consider regenerating the code.
+      Consider querying the environment state through perception-based tool calls and prints to see if the task is completed.
+      Please respond with EXACTLY ONE of the following:
+      - The word 'REGENERATE' followed immediately by new Python code in a fenced code block (```python...```) if you want to modify the code.
+      - The word 'FINISH' if the task appears to be complete
+
+api_servers:
+  - _target_: capx.serving.launch_sam3_server.main
+    device: cuda
+    port: 8114
+    host: 127.0.0.1
+
+  - _target_: capx.serving.launch_contact_graspnet_server.main
+    port: 8115
+    host: 127.0.0.1
+
+  - _target_: capx.serving.launch_pyroki_server.main
+    port: 8116
+    host: 127.0.0.1
+    robot: panda_description
+    target_link: panda_hand
+
+record_video: true
+output_dir: ./outputs/multiturn_franka_robosuite_nut_disassembly_variants
+
+trials: 100
+num_workers: 12

@@ -1,0 +1,104 @@
+# Usage: uv run capx/envs/launch.py --config-path env_configs/two_arm_handback/two_arm_handback_variants_multiturn.yaml
+#
+# two_arm_handback: reverse of two_arm_handover (TwoArmHandbackVariants, see
+# capx/envs/simulators/robosuite_handback_variants.py). Arm 1 starts holding the hammer by its
+# handle in the air; Arm 0 has to take it back by the handle while Arm 1 still holds it, Arm 1
+# lets go, Arm 0 puts the hammer down on the table and both arms move clear. Success needs the
+# handover to have happened (tracked over the episode), the hammer resting on the table, not
+# touched by either robot, both grippers >= 8 cm away, and no drop (docs/two-arm-handback.md).
+#
+# Presets (low_level.variation): every two_arm_handover preset --
+#   baseline, color_shift_mild, color_shift_strong, object_position_shift,
+#   robot_position_shift, lighting_bright, lighting_dim, distractor_object,
+#   target_object_swap, language_paraphrase, compound_hard, harder_handover, camera orbits,
+#   action_noise_*, action_bias_*.
+# The class prompt plus the multi-turn hint (same pattern as the cube_unstack multi-turn yaml).
+# Presets with a prompt fix (target_object_swap) replace `prompt` wholesale in the sweep's yaml
+# patcher, so the hint is only present for presets without one.
+
+env:
+  _target_: capx.envs.tasks.franka.two_arm_handback.TwoArmHandbackCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level:
+      _target_: capx.envs.simulators.robosuite_handback_variants.RobosuiteHandbackVariantsEnv
+      privileged: false
+      enable_render: true
+      variation: baseline
+    privileged: false
+    apis:
+      - FrankaHandoverApi
+    prompt: |
+      You are controlling a two-arm Franka Emika robot system with API described below.
+      Goal: Arm 1 is holding the hammer by its handle in the air between the two arms. Hand it back to Arm 0: Arm 0 should grasp the hammer handle (not the hammer head) while Arm 1 still holds it, then Arm 1 should open its gripper and move away. Arm 0 should then put the hammer down gently on the table, open its gripper and move clear, so that at the end the hammer rests on the table and neither arm touches it. Arm 0 must take the hammer at least 0.10 m above the table. The hammer must not be dropped or thrown: letting go of it above the table, or Arm 1 opening before Arm 0 holds it, fails the task.
+
+      Coordinate system:
+      - All pose functions accept positions in robot0's base frame (same coordinate system as returned/used by get_object_pose/goto_pose_arm*).
+      - The table surface is not necessarily at z=0.
+      - The coordinate axis follows these conventions:
+        - Z-axis: up (positive) and down (negative)
+        - X-axis: right (positive) and left (negative)
+        - Y-axis: forward (positive) and backward (negative)
+
+      Environment details:
+      - Arm 0 (left) and Arm 1 (right) are positioned on opposite sides of the table.
+      - The hammer handle length is randomized between 0.15m and 0.25m.
+      - Arm 1 holds the hammer horizontally, aligned along the X-axis, gripping the handle near its end with the gripper facing down. The hammer head points toward Arm 0 (-X) and the handle toward Arm 1 (+X).
+      - Arm 1 starts with its gripper closed on the handle; Arm 0 starts with its gripper open.
+
+      Critical information:
+      - The table is only in front of Arm 0 (roughly x between 0.22 and 0.50). The region between the arms where the hammer is held has no table under it: if the hammer falls there it drops to the floor, making the task UNRECOVERABLE.
+      - The table is narrow along X; the hammer fits on it lying along the Y-axis.
+      - AVOID COLLISIONS. You must decompose movements into rotation and translation components, moving stepwise. Reason about the optimal sequence of waypoints to safely avoid collisions.
+      - Arm links have volume, and intermediate motions are not collision-checked. Keep a minimum 8cm buffer between grippers
+
+      Reference quaternions:
+      - Arm0 gripper facing down opening along X-axis: [0, 0.707, 0.707, 0].
+      - Arm0 gripper facing down opening along Y-axis: [0, 1, 0, 0].
+      - Arm1 gripper facing down opening along Y-axis: [0, 0, 1, 0].
+
+      Arm gripper approximate initial positions (robot0 frame). These values are rough and vary by a few centimeters each trial:
+      - Arm0: x = 0.44. y = 0.0
+      - Arm1 (holding the hammer): x = 0.92, y between -0.06 and 0.06, z between 0.18 and 0.21
+
+      You may write python code comments for reasoning but ONLY write the executable Python code and do not write it in code fences.
+      The functions (APIs) below are already imported to the environment. If you want to use numpy, you need to import it explicitly.
+      After this code executes, you will receive the current console stdout and stderr (any errors or print statements made in the code). You will then have the chance to write new code to query the environment state and/or complete the task.
+    multi_turn_prompt: |
+      The following code blocks were just executed:
+      ```python
+      {executed_code}
+      ```
+      The current console stdout is:
+      ```
+      {console_stdout}
+      ```
+      The current console stderr is:
+      ```
+      {console_stderr}
+      ```
+      If there were no errors during compilation or execution, the console stderr will be empty. If there were errors, consider regenerating the code.
+      Consider querying the environment state through perception-based tool calls and prints to see if the task is completed.
+      Please respond with EXACTLY ONE of the following:
+      - The word 'REGENERATE' followed immediately by new Python code in a fenced code block (```python...```) if you want to modify the code.
+      - The word 'FINISH' if the task appears to be complete
+
+
+api_servers:
+  - _target_: capx.serving.launch_sam3_server.main
+    device: cuda
+    port: 8114
+    host: 127.0.0.1
+
+  - _target_: capx.serving.launch_pyroki_server.main
+    port: 8116
+    host: 127.0.0.1
+    robot: panda_description
+    target_link: panda_hand
+
+record_video: true
+output_dir: ./outputs/multiturn_two_arm_handback_variants
+
+trials: 100
+num_workers: 5
+use_oracle_code: false

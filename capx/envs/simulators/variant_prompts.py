@@ -63,21 +63,31 @@ double-transforming or silently missing a match.
 from __future__ import annotations
 
 from capx.envs.tasks.franka.franka_cube_restack import PROMPT as _CUBE_RESTACK_PROMPT
+from capx.envs.tasks.franka.franka_cube_putdown import PROMPT as _CUBE_PUTDOWN_PROMPT
 from capx.envs.tasks.franka.franka_cube_unstack import PROMPT as _CUBE_UNSTACK_PROMPT
 from capx.envs.tasks.franka.franka_lift import PROMPT as _CUBE_LIFTING_PROMPT
 from capx.envs.tasks.franka.franka_nut_assembly import PROMPT as _NUT_ASSEMBLY_PROMPT
+from capx.envs.tasks.franka.franka_nut_disassembly import PROMPT as _NUT_DISASSEMBLY_PROMPT
 from capx.envs.tasks.franka.franka_pick_place import PROMPT as _CUBE_STACK_PROMPT
 from capx.envs.tasks.franka.franka_spill_wipe import PROMPT as _SPILL_WIPE_PROMPT
+from capx.envs.tasks.franka.franka_spill_spread import PROMPT as _SPILL_SPREAD_PROMPT
+from capx.envs.tasks.franka.two_arm_handback import PROMPT as _TWO_ARM_HANDBACK_PROMPT
 from capx.envs.tasks.franka.two_arm_handover import PROMPT as _TWO_ARM_HANDOVER_PROMPT
+from capx.envs.tasks.franka.two_arm_putdown import PROMPT as _TWO_ARM_PUTDOWN_PROMPT
 
 TASK_PROMPTS: dict[str, str] = {
     "cube_stack": _CUBE_STACK_PROMPT,
     "cube_restack": _CUBE_RESTACK_PROMPT,
     "cube_unstack": _CUBE_UNSTACK_PROMPT,
     "cube_lifting": _CUBE_LIFTING_PROMPT,
+    "cube_putdown": _CUBE_PUTDOWN_PROMPT,
     "nut_assembly": _NUT_ASSEMBLY_PROMPT,
+    "nut_disassembly": _NUT_DISASSEMBLY_PROMPT,
     "spill_wipe": _SPILL_WIPE_PROMPT,
+    "spill_spread": _SPILL_SPREAD_PROMPT,
     "two_arm_handover": _TWO_ARM_HANDOVER_PROMPT,
+    "two_arm_handback": _TWO_ARM_HANDBACK_PROMPT,
+    "two_arm_putdown": _TWO_ARM_PUTDOWN_PROMPT,
 }
 
 _STACK_COLOR_FIX: list[tuple[str, str]] = [
@@ -127,6 +137,15 @@ _UNSTACK_SHAPE_FIX: list[tuple[str, str]] = [
 
 _LIFT_COLOR_FIX: list[tuple[str, str]] = [("red ", "")]
 _LIFT_SHAPE_FIX: list[tuple[str, str]] = [("cube", "object")]
+# cube_putdown reuses the lift colour/shape fixes; its target-zone preset adds the marker to
+# the Goal line (applied first, table order, so the colour/shape fixes then edit it).
+_PUTDOWN_ZONE_FIX: list[tuple[str, str]] = [
+    (
+        "Gently put the red cube down on the table: lower it until it rests on the table,",
+        "Gently put the red cube down inside the green square marked on the table: lower it until it "
+        "rests on the table with its centre inside the square,",
+    )
+]
 
 _NUT_COLOR_FIX: list[tuple[str, str]] = [("brown square nut", "square nut")]
 _NUT_SHAPE_FIX: list[tuple[str, str]] = [
@@ -134,9 +153,38 @@ _NUT_SHAPE_FIX: list[tuple[str, str]] = [
     ("square nut", "round nut"),
 ]
 
+# nut_disassembly: same nut words as nut_assembly, plus its peg is named "square peg", which
+# the round-nut swap also has to fix; both_nuts rewrites the Goal line for both nuts.
+_NUT_DIS_SHAPE_FIX: list[tuple[str, str]] = _NUT_SHAPE_FIX + [("square peg", "round peg")]
+_NUT_DIS_GOAL = _NUT_DISASSEMBLY_PROMPT.strip().splitlines()[1]
+_NUT_DIS_BOTH_FIX: list[tuple[str, str]] = [
+    (
+        _NUT_DIS_GOAL,
+        "Goal: Two nuts are seated on their pegs: the `brown square nut` on the `square peg` and the "
+        "`round nut` on the `round peg` (each peg sticks up through its nut's hole). Take both nuts off "
+        "their pegs: for each nut, grasp it, lift it straight up until it is clear above the top of its "
+        "peg, then gently put it down flat on the table at least 15 cm away from both pegs and from the "
+        "other nut, and open the gripper. Move the gripper away from the nuts at the end. Nothing should "
+        "be dropped from a height.",
+    )
+]
+
 _WIPE_COLOR_FIX: list[tuple[str, str]] = [("brown ", "")]
+# spill_spread: a tint recolours the deposited stain (the yellow region keeps its colour), so
+# "brown" is dropped as in spill_wipe; two_clusters presets mark two separate regions.
+_SPREAD_TWO_REGIONS_FIX: list[tuple[str, str]] = [
+    ("over the whole 'yellow marked region' on the table", "over both 'yellow marked regions' on the table (there are two separate regions)"),
+    ("pressed onto the yellow marked region; cover all of the region.", "pressed onto a yellow marked region; cover all of both regions."),
+    ("Stay inside the yellow marked region: do not press the sponge onto the table outside it,", "Stay inside the yellow marked regions: do not press the sponge onto the table outside them,"),
+    ("Use the region extents", "Use each region's extents"),
+]
 
 _HANDOVER_SHAPE_FIX: list[tuple[str, str]] = [("hammer", "mallet")]
+# two_arm_putdown: the compact swap pot (POT_CONFIG_SWAPS) has its handles 0.084 m above its
+# bottom (body half-size 0.05, handle radius 0.016), not the default pot's 0.13 m.
+_PUTDOWN_POT_SWAP_FIX: list[tuple[str, str]] = [
+    ("The handle bars sit 0.13 m above the pot's bottom", "The (solid, block-shaped) handles sit 0.084 m above the pot's bottom"),
+]
 
 TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
     "cube_stack": {
@@ -164,19 +212,47 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "compound_hard": _LIFT_COLOR_FIX,
         "target_object_swap": _LIFT_SHAPE_FIX,
     },
+    "cube_putdown": {
+        "putdown_target_zone": _PUTDOWN_ZONE_FIX,
+        "color_shift_mild": _LIFT_COLOR_FIX,
+        "color_shift_strong": _LIFT_COLOR_FIX,
+        "compound_hard": _LIFT_COLOR_FIX,
+        "target_object_swap": _LIFT_SHAPE_FIX,
+    },
     "nut_assembly": {
         "color_shift_mild": _NUT_COLOR_FIX,
         "color_shift_strong": _NUT_COLOR_FIX,
         "compound_hard": _NUT_COLOR_FIX,
         "target_object_swap": _NUT_SHAPE_FIX,
     },
+    "nut_disassembly": {
+        "both_nuts": _NUT_DIS_BOTH_FIX,
+        "color_shift_mild": _NUT_COLOR_FIX,
+        "color_shift_strong": _NUT_COLOR_FIX,
+        "compound_hard": _NUT_COLOR_FIX,
+        "target_object_swap": _NUT_DIS_SHAPE_FIX,
+    },
     "spill_wipe": {
         "color_shift_mild": _WIPE_COLOR_FIX,
         "color_shift_strong": _WIPE_COLOR_FIX,
         "compound_hard": _WIPE_COLOR_FIX,
     },
+    "spill_spread": {
+        "color_shift_mild": _WIPE_COLOR_FIX,
+        "color_shift_strong": _WIPE_COLOR_FIX,
+        "compound_hard": _WIPE_COLOR_FIX,
+        "target_object_swap": _SPREAD_TWO_REGIONS_FIX,
+        "harder_spill": _SPREAD_TWO_REGIONS_FIX,
+    },
     "two_arm_handover": {
         "target_object_swap": _HANDOVER_SHAPE_FIX,
+    },
+    "two_arm_handback": {
+        "target_object_swap": _HANDOVER_SHAPE_FIX,
+        "harder_handover": [("at least 0.10 m above the table", "at least 0.16 m above the table")],
+    },
+    "two_arm_putdown": {
+        "target_object_swap": _PUTDOWN_POT_SWAP_FIX,
     },
 }
 

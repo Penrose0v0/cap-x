@@ -1,0 +1,53 @@
+# Usage: uv run capx/envs/launch.py --config-path env_configs/cube_putdown/franka_robosuite_cube_putdown_variants.yaml
+#
+# cube_putdown: reverse of cube_lifting (PutdownVariants, see
+# capx/envs/simulators/robosuite_cube_putdown_variants.py). The episode starts with the cube
+# grasped and lifted 10-20 cm; success = cube resting flat on the table, at rest, released
+# (not grasped, not touching the gripper), grip site >= 6 cm from it, and never dropped (never
+# unsupported more than 1.5 cm above the table, never hitting it faster than 0.55 m/s).
+#
+# Presets (low_level.variation): every cube_lifting preset except lift_higher --
+#   baseline, color_shift_mild, color_shift_strong, object_position_shift,
+#   robot_position_shift, lighting_bright, lighting_dim, distractor_object,
+#   target_object_swap, language_paraphrase, compound_hard, camera orbits, action_noise_*,
+#   action_bias_* -- plus the difficulty preset putdown_target_zone (put it down inside a
+#   green square marked on the table).
+# No `prompt:` here: the cube_lifting variants yaml only carries one because its default
+# variation is color_shift_mild; this one defaults to baseline, where FrankaPutdownCodeEnv's own
+# prompt is right, and the sweep's yaml patcher sets the corrected text for presets that need
+# one (variant_prompts.py).
+
+env:
+  _target_: capx.envs.tasks.franka.franka_cube_putdown.FrankaPutdownCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level:
+      _target_: capx.envs.simulators.robosuite_cube_putdown_variants.FrankaRobosuiteCubePutdownVariantsLowLevel
+      privileged: false
+      enable_render: true
+      variation: baseline
+    privileged: false
+    apis:
+      - FrankaControlApi
+
+api_servers:
+  - _target_: capx.serving.launch_sam3_server.main
+    device: cuda
+    port: 8114
+    host: 127.0.0.1
+
+  - _target_: capx.serving.launch_contact_graspnet_server.main
+    port: 8115
+    host: 127.0.0.1
+
+  - _target_: capx.serving.launch_pyroki_server.main
+    port: 8116
+    host: 127.0.0.1
+    robot: panda_description
+    target_link: panda_hand
+
+record_video: true
+output_dir: ./outputs/franka_robosuite_cube_putdown_variants
+
+trials: 100
+num_workers: 12

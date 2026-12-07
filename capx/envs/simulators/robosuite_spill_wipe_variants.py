@@ -293,6 +293,8 @@ class FrankaRobosuiteSpillWipeVariantsLowLevel(RobosuiteBaseEnv):
 
     _SUBSAMPLE_RATE = 10
     _ACTION_SLICE = -2  # Wipe env uses action[:-2] instead of action[:-1]
+    # The robosuite env class built below; subclasses (e.g. spill_spread) swap in their own.
+    VARIANTS_ENV_CLS = WipeVariants
 
     def __init__(
         self,
@@ -334,7 +336,7 @@ class FrankaRobosuiteSpillWipeVariantsLowLevel(RobosuiteBaseEnv):
         if privileged:
             if not enable_render:
                 self.render_camera_names = []
-                self.robosuite_env = WipeVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     use_camera_obs=False,
                     has_renderer=False,
                     has_offscreen_renderer=False,
@@ -345,7 +347,7 @@ class FrankaRobosuiteSpillWipeVariantsLowLevel(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
             else:
-                self.robosuite_env = WipeVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     has_renderer=False,
                     has_offscreen_renderer=True,
                     camera_names=self.render_camera_names,
@@ -356,7 +358,7 @@ class FrankaRobosuiteSpillWipeVariantsLowLevel(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
         else:
-            self.robosuite_env = WipeVariants(
+            self.robosuite_env = self.VARIANTS_ENV_CLS(
                 has_renderer=True,
                 has_offscreen_renderer=True,
                 camera_names=self.render_camera_names,

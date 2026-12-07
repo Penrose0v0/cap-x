@@ -72,6 +72,11 @@ declare -A TASK_CONFIG_MAP=(
     [cube_restack]="env_configs/cube_restack/franka_robosuite_cube_restack_variants.yaml"
     # Reverse task (2026-12): explicit only, kept out of TASK_ORDER so "all" sweeps stay as they were.
     [cube_unstack]="env_configs/cube_unstack/franka_robosuite_cube_unstack_variants.yaml"
+    [two_arm_putdown]="env_configs/two_arm_putdown/franka_robosuite_two_arm_putdown_variants.yaml"
+    [two_arm_handback]="env_configs/two_arm_handback/two_arm_handback_variants.yaml"
+    [spill_spread]="env_configs/spill_spread/franka_robosuite_spill_spread_variants.yaml"
+    [cube_putdown]="env_configs/cube_putdown/franka_robosuite_cube_putdown_variants.yaml"
+    [nut_disassembly]="env_configs/nut_disassembly/franka_robosuite_nut_disassembly_variants.yaml"
     [cube_lifting]="env_configs/cube_lifting/franka_robosuite_cube_lifting_variants.yaml"
     [nut_assembly]="env_configs/nut_assembly/franka_robosuite_nut_assembly_variants.yaml"
     [spill_wipe]="env_configs/spill_wipe/franka_robosuite_spill_wipe_variants.yaml"

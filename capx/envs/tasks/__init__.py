@@ -9,13 +9,18 @@ from .base import (
     register_exec_env,
 )
 from .franka.franka_cube_restack import FrankaRestackCodeEnv
+from .franka.franka_cube_putdown import FrankaPutdownCodeEnv
 from .franka.franka_cube_unstack import FrankaUnstackCodeEnv
 from .franka.franka_lift import FrankaLiftCodeEnv
 from .franka.franka_nut_assembly import FrankaNutAssemblyCodeEnv
+from .franka.franka_nut_disassembly import FrankaNutDisassemblyCodeEnv
 from .franka.franka_pick_place import FrankaPickPlaceCodeEnv
 from .franka.franka_spill_wipe import FrankaSpillWipeCodeEnv
+from .franka.franka_spill_spread import FrankaSpillSpreadCodeEnv
+from .franka.two_arm_handback import TwoArmHandbackCodeEnv
 from .franka.two_arm_handover import TwoArmHandoverCodeEnv
 from .franka.two_arm_lift import TwoArmLiftCodeEnv
+from .franka.two_arm_putdown import TwoArmPutdownCodeEnv
 
 register_exec_env("franka_real_code_env", FrankaPickPlaceCodeEnv)
 register_config(
@@ -173,6 +178,46 @@ register_config(
     CodeExecEnvConfig(
         low_level="franka_robosuite_cubes_unstack_variants_low_level",
         apis=["FrankaControlApi"],
+    ),
+)
+register_exec_env("franka_spill_spread_code_env", FrankaSpillSpreadCodeEnv)
+register_config(
+    "franka_spill_spread_code_env",
+    CodeExecEnvConfig(
+        low_level="franka_robosuite_spill_spread_variants_low_level",
+        apis=["FrankaControlSpillWipeApi"],
+    ),
+)
+register_exec_env("franka_putdown_code_env", FrankaPutdownCodeEnv)
+register_config(
+    "franka_putdown_code_env",
+    CodeExecEnvConfig(
+        low_level="franka_robosuite_cube_putdown_variants_low_level",
+        apis=["FrankaControlApi"],
+    ),
+)
+register_exec_env("franka_nut_disassembly_code_env", FrankaNutDisassemblyCodeEnv)
+register_config(
+    "franka_nut_disassembly_code_env",
+    CodeExecEnvConfig(
+        low_level="franka_robosuite_nut_disassembly_variants_low_level",
+        apis=["FrankaControlApi"],
+    ),
+)
+register_exec_env("two_arm_handback_code_env", TwoArmHandbackCodeEnv)
+register_config(
+    "two_arm_handback_code_env",
+    CodeExecEnvConfig(
+        low_level="two_arm_handback_variants_robosuite",
+        apis=["FrankaHandoverApi"],
+    ),
+)
+register_exec_env("two_arm_putdown_code_env", TwoArmPutdownCodeEnv)
+register_config(
+    "two_arm_putdown_code_env",
+    CodeExecEnvConfig(
+        low_level="two_arm_putdown_variants_robosuite",
+        apis=["FrankaTwoArmLiftApi"],
     ),
 )
 

@@ -267,6 +267,9 @@ class FrankaRobosuiteNutAssemblyVariantsLowLevel(RobosuiteBaseEnv):
     """
 
     _SUBSAMPLE_RATE = 5
+    # The robosuite env class built in __init__; the nut_disassembly wrapper
+    # (robosuite_nut_disassembly_variants.py) swaps in its own subclass of NutAssemblyVariants.
+    VARIANTS_ENV_CLS: type[NutAssemblyVariants] = NutAssemblyVariants
 
     def __init__(
         self,
@@ -313,7 +316,7 @@ class FrankaRobosuiteNutAssemblyVariantsLowLevel(RobosuiteBaseEnv):
         if privileged:
             if not enable_render:
                 self.render_camera_names = []
-                self.robosuite_env = NutAssemblyVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     use_camera_obs=False,
                     has_renderer=False,
                     has_offscreen_renderer=False,
@@ -322,7 +325,7 @@ class FrankaRobosuiteNutAssemblyVariantsLowLevel(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
             else:
-                self.robosuite_env = NutAssemblyVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     has_renderer=False,
                     has_offscreen_renderer=True,
                     camera_names=self.render_camera_names,
@@ -331,7 +334,7 @@ class FrankaRobosuiteNutAssemblyVariantsLowLevel(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
         else:
-            self.robosuite_env = NutAssemblyVariants(
+            self.robosuite_env = self.VARIANTS_ENV_CLS(
                 has_renderer=True,
                 has_offscreen_renderer=True,
                 camera_names=self.render_camera_names,

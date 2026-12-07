@@ -436,6 +436,8 @@ class RobosuiteTwoArmLiftVariantsEnv(RobosuiteBaseEnv):
     """
 
     _SUBSAMPLE_RATE = 4
+    # The robosuite env class constructed below; subclasses (e.g. two_arm_putdown) swap it.
+    VARIANTS_ENV_CLS = TwoArmLiftVariants
 
     def __init__(
         self,
@@ -489,7 +491,7 @@ class RobosuiteTwoArmLiftVariantsEnv(RobosuiteBaseEnv):
         if privileged:
             if not enable_render:
                 self.render_camera_names = []
-                self.robosuite_env = TwoArmLiftVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     use_camera_obs=False,
                     has_renderer=False,
                     has_offscreen_renderer=False,
@@ -497,7 +499,7 @@ class RobosuiteTwoArmLiftVariantsEnv(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
             else:
-                self.robosuite_env = TwoArmLiftVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     has_renderer=False,
                     has_offscreen_renderer=True,
                     camera_names=self.render_camera_names,
@@ -506,7 +508,7 @@ class RobosuiteTwoArmLiftVariantsEnv(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
         else:
-            self.robosuite_env = TwoArmLiftVariants(
+            self.robosuite_env = self.VARIANTS_ENV_CLS(
                 has_renderer=True,
                 has_offscreen_renderer=True,
                 camera_names=self.render_camera_names,

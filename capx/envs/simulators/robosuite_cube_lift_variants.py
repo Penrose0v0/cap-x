@@ -325,6 +325,8 @@ class FrankaRobosuiteCubeLiftVariantsLowLevel(RobosuiteBaseEnv):
     """
 
     _SUBSAMPLE_RATE = 2
+    # The robosuite env class constructed below; subclasses (e.g. cube_putdown) swap it.
+    VARIANTS_ENV_CLS = LiftVariants
 
     def __init__(
         self,
@@ -366,7 +368,7 @@ class FrankaRobosuiteCubeLiftVariantsLowLevel(RobosuiteBaseEnv):
         if privileged:
             if not enable_render:
                 self.render_camera_names = []
-                self.robosuite_env = LiftVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     use_camera_obs=False,
                     has_renderer=False,
                     has_offscreen_renderer=False,
@@ -377,7 +379,7 @@ class FrankaRobosuiteCubeLiftVariantsLowLevel(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
             else:
-                self.robosuite_env = LiftVariants(
+                self.robosuite_env = self.VARIANTS_ENV_CLS(
                     has_renderer=False,
                     has_offscreen_renderer=True,
                     camera_names=self.render_camera_names,
@@ -388,7 +390,7 @@ class FrankaRobosuiteCubeLiftVariantsLowLevel(RobosuiteBaseEnv):
                     **common_kwargs,
                 )
         else:
-            self.robosuite_env = LiftVariants(
+            self.robosuite_env = self.VARIANTS_ENV_CLS(
                 has_renderer=True,
                 has_offscreen_renderer=True,
                 camera_names=self.render_camera_names,
