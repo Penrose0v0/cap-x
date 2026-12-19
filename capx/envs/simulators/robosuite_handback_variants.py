@@ -45,6 +45,7 @@ from capx.envs.simulators.robosuite_handover_variants import (
     RobosuiteHandoverVariantsEnv,
     TwoArmHandoverVariants,
 )
+from capx.envs.simulators.variant_dynamic import is_moving_target_preset
 
 # ----------------------------- In-hand reset -----------------------------
 # Arm 1's hold pose, in robot0's base frame (the frame of the task API). Centred on where
@@ -116,9 +117,12 @@ PROMPT_PARAPHRASES = [
     "place it gently on the table and move both arms away from it. Quaternions are WXYZ.",
 ]
 
-# Every two_arm_handover preset. harder_handover keeps its meaning: the handover height
+# Every two_arm_handover preset except the moving_target_* ones (the hammer starts in Arm 1's
+# hand, nothing on the table can move). harder_handover keeps its meaning: the handover height
 # threshold (here: where the take-back has to happen) rises from 0.10 m to 0.16 m.
-VARIATIONS: dict[str, dict[str, Any]] = dict(_HANDOVER_VARIATIONS)
+VARIATIONS: dict[str, dict[str, Any]] = {
+    name: cfg for name, cfg in _HANDOVER_VARIATIONS.items() if not is_moving_target_preset(name)
+}
 
 
 def _quat_wxyz_to_mat(q: np.ndarray) -> np.ndarray:

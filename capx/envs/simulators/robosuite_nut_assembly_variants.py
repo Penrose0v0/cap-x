@@ -29,6 +29,7 @@ from viser.extras import ViserUrdf
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
+from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin, build_carrier
 from capx.envs.simulators.variants_common import VariantMixin
 from capx.utils.camera_utils import obs_get_rgb
 from capx.utils.depth_utils import depth_color_to_pointcloud
@@ -109,9 +110,24 @@ VARIATIONS: dict[str, dict[str, Any]] = {
 
 VARIATIONS.update(CAMERA_ORBIT_PRESETS)
 VARIATIONS.update(ACTION_NOISE_PRESETS)
+# Dynamic-task presets (variant_dynamic.py): the active nut (the square nut, or the round one
+# under target_object_swap) slides across the table on a hidden carrier at 0.03 / 0.06 m/s;
+# the pegs are arena fixtures and stay put. Composable with the presets above. Under
+# both_nuts only the square nut moves. nut_disassembly filters these out (its nut starts
+# seated on the peg).
+VARIATIONS.update(MOVING_TARGET_PRESETS)
+
+# Half extent of the carrier slab. The default 0.30 m leaves the pegs (x = 0.23) off the slab
+# when its displacement is negative in x, so a nut seated on a peg would rest half on the
+# 2 mm slab edge; 0.45 m keeps the whole 0.8 m table covered at every displacement.
+MOVING_TARGET_CARRIER_HALF_SIZE_M = 0.45
+# Obstacle radii for the carrier's sweep (world xy, metres): a peg (half-side 1.6 cm / radius
+# 2 cm) plus the moving nut's own 8 cm handle reach; the other nut when it is on the table.
+PEG_OBSTACLE_RADIUS_M = 0.05
+NUT_OBSTACLE_RADIUS_M = 0.14
 
 
-class NutAssemblyVariants(VariantMixin, NutAssemblySquare):
+class NutAssemblyVariants(MovingTargetMixin, VariantMixin, NutAssemblySquare):
     """NutAssemblySquare with composable, independently-toggleable perturbations for robustness eval.
 
         - color_tint (4-tuple): rgba tint multiplier applied to the active nut's material(s).
@@ -133,6 +149,8 @@ class NutAssemblyVariants(VariantMixin, NutAssemblySquare):
         - both_nuts (bool): if True, uses upstream single_object_mode=0 (both the square and
           round nut present, both must be inserted). A difficulty knob, not a perturbation --
           see the VARIATIONS["both_nuts"] note on why it doesn't compose with the other presets.
+        - moving_target (dict, via the moving_target_* presets): the active nut slides across
+          the table on a hidden carrier (variant_dynamic.py); the pegs do not move.
 
     Pick one of the ~10 named presets in `VARIATIONS` via `variation`, optionally layering
     ad-hoc tweaks via `variation_overrides`.
@@ -183,6 +201,35 @@ class NutAssemblyVariants(VariantMixin, NutAssemblySquare):
         self._apply_lighting()
         self._apply_robot_offset()
         self._apply_object_position_bias()
+        # Last: the carrier needs the final active nut (after a swap) and the assembled worldbody.
+        self._install_moving_target()
+
+    # ----------------------- Moving target (variant_dynamic.py) -----------------------
+
+    def _moving_target_object(self) -> Any:
+        return next(obj for obj in self.nuts if obj.name == self._active_nut_name)
+
+    def _install_moving_target(self) -> None:
+        cfg = dict(self.variation_config)
+        if cfg.get("moving_target"):
+            cfg["moving_target"] = {"carrier_half_size_m": MOVING_TARGET_CARRIER_HALF_SIZE_M, **cfg["moving_target"]}
+        self._moving_target = build_carrier(
+            cfg, self.model.worldbody, self._moving_target_object(), float(self.table_offset[2])
+        )
+
+    def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
+        obstacles: list[tuple[Any, float]] = [
+            (np.array(self.sim.data.body_xpos[bid][:2]), PEG_OBSTACLE_RADIUS_M)
+            for bid in (self.peg1_body_id, self.peg2_body_id)
+        ]
+        for nut in self.nuts:
+            if nut.name == self._active_nut_name:
+                continue
+            pos = np.array(self.sim.data.body_xpos[self.obj_body_id[nut.name]])
+            # A cleared nut sits at (10, 10, 10), far off the table.
+            if np.linalg.norm(pos[:2] - np.asarray(self.table_offset[:2])) < 1.0:
+                obstacles.append((pos[:2], NUT_OBSTACLE_RADIUS_M))
+        return obstacles
 
     def _apply_color_tint(self) -> None:
         tint = self.variation_config.get("color_tint")
@@ -410,6 +457,7 @@ class FrankaRobosuiteNutAssemblyVariantsLowLevel(RobosuiteBaseEnv):
         # also the blocks are reset to be in air, so if we sample from the initial state, the blocks are not at the correct height
         for _ in range(100):
             self._step_once()
+        self._images_stale = True  # the settle steps above skip the camera observables
 
         obs = self.get_observation()
         self.gripper_link_wxyz_xyz = np.concatenate(
@@ -436,8 +484,10 @@ class FrankaRobosuiteNutAssemblyVariantsLowLevel(RobosuiteBaseEnv):
 
         if self._record_frames and self._sim_step_count % self._subsample_rate == 0:
             self.robosuite_env.step(action[:-1])
+            self._images_stale = False
         else:
             self.robosuite_env.step(action[:-1], skip_render_images=True)
+            self._images_stale = True
 
         self._sim_step_count += 1
 
@@ -483,6 +533,7 @@ class FrankaRobosuiteNutAssemblyVariantsLowLevel(RobosuiteBaseEnv):
                 self.robosuite_env.step(action[:-1])
             else:
                 self.robosuite_env.step(action[:-1], skip_render_images=True)
+            self._images_stale = not need_render
 
             self._sim_step_count += 1
 
@@ -494,6 +545,15 @@ class FrankaRobosuiteNutAssemblyVariantsLowLevel(RobosuiteBaseEnv):
 
             steps += 1
             self._sim_step_count += 1
+
+        # The observation's robot_cartesian_pos is built from this; without the update it
+        # would report the pose from before the move until the next gripper step.
+        self.gripper_link_wxyz_xyz = np.concatenate(
+            [
+                self.robosuite_env.sim.data.xquat[self.gripper_link_idx],
+                self.robosuite_env.sim.data.xpos[self.gripper_link_idx],
+            ]
+        )
 
     def _get_nut_pose(self, robosuite_obs: dict[str, Any]) -> dict[str, Any]:
         """Get the active nut's (and its handle's, and its peg's) pose in the robot base frame."""
@@ -570,8 +630,17 @@ class FrankaRobosuiteNutAssemblyVariantsLowLevel(RobosuiteBaseEnv):
         """Compute if the task is completed."""
         return self.robosuite_env._check_success()
 
+    def get_current_time_s(self) -> float:
+        """Simulated seconds since reset. This wrapper's `_step_once` / `move_to_joints_blocking`
+        advance `_sim_step_count` twice per control step (kept from the original
+        FrankaRobosuiteNutAssembly for its video cadence), so the base class's count-based
+        clock would run at twice the sim rate; the moving_target_* carrier runs on sim time."""
+        return self._sim_step_count / (2.0 * float(self.robosuite_env.control_freq))
+
     def get_observation(self) -> dict[str, Any]:
         """Get observation in FrankaRobosuiteNutAssembly format."""
+        # The nut may have moved since the camera was last rendered (moving_target_*).
+        self.refresh_images_if_stale()
         robosuite_obs = self.robosuite_env._get_observations(force_update=True)
         pose_dict = self._get_nut_pose(robosuite_obs)
 

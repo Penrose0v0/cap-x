@@ -25,7 +25,8 @@ import os
 import re
 import sys
 
-TASKS = ["cube_lifting", "cube_stack", "cube_restack", "nut_assembly", "spill_wipe", "two_arm_handover", "two_arm_lift"]
+TASKS = ["cube_lifting", "cube_stack", "cube_restack", "nut_assembly", "spill_wipe", "two_arm_handover", "two_arm_lift",
+         "cube_unstack", "cube_putdown", "nut_disassembly", "spill_spread", "two_arm_handback", "two_arm_putdown"]
 
 PRESET_SETS = {
     "singles": ["baseline", "color_shift_mild", "color_shift_strong", "object_position_shift", "robot_position_shift",
@@ -33,6 +34,9 @@ PRESET_SETS = {
     "camera": ["baseline", "camera_shift_mild", "camera_shift_strong"]
               + [f"camera_az{az:03d}_r{r}" for r in ("025", "100") for az in (0, 45, 90, 135, 180)],
     "difficulty": ["baseline", "lift_higher", "stack_3_cubes", "both_nuts", "harder_spill", "harder_handover", "harder_lift"],
+    # Moving-object presets (variant_dynamic.py): cube_lifting, cube_stack, cube_restack, cube_unstack,
+    # nut_assembly, two_arm_handover, two_arm_lift.
+    "dynamic": ["baseline", "moving_target_slow", "moving_target_fast"],
 }
 
 # Date from which a task's heuristics/<task>/solver_s3.py has had its current content.

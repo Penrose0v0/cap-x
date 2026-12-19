@@ -73,7 +73,9 @@ from capx.envs.tasks.franka.franka_spill_wipe import PROMPT as _SPILL_WIPE_PROMP
 from capx.envs.tasks.franka.franka_spill_spread import PROMPT as _SPILL_SPREAD_PROMPT
 from capx.envs.tasks.franka.two_arm_handback import PROMPT as _TWO_ARM_HANDBACK_PROMPT
 from capx.envs.tasks.franka.two_arm_handover import PROMPT as _TWO_ARM_HANDOVER_PROMPT
+from capx.envs.tasks.franka.two_arm_lift import PROMPT as _TWO_ARM_LIFT_PROMPT
 from capx.envs.tasks.franka.two_arm_putdown import PROMPT as _TWO_ARM_PUTDOWN_PROMPT
+from capx.envs.simulators.variant_dynamic import moving_target_sentence
 
 TASK_PROMPTS: dict[str, str] = {
     "cube_stack": _CUBE_STACK_PROMPT,
@@ -86,6 +88,7 @@ TASK_PROMPTS: dict[str, str] = {
     "spill_wipe": _SPILL_WIPE_PROMPT,
     "spill_spread": _SPILL_SPREAD_PROMPT,
     "two_arm_handover": _TWO_ARM_HANDOVER_PROMPT,
+    "two_arm_lift": _TWO_ARM_LIFT_PROMPT,
     "two_arm_handback": _TWO_ARM_HANDBACK_PROMPT,
     "two_arm_putdown": _TWO_ARM_PUTDOWN_PROMPT,
 }
@@ -137,6 +140,28 @@ _UNSTACK_SHAPE_FIX: list[tuple[str, str]] = [
 
 _LIFT_COLOR_FIX: list[tuple[str, str]] = [("red ", "")]
 _LIFT_SHAPE_FIX: list[tuple[str, str]] = [("cube", "object")]
+# cube_lifting moving_target_* (variant_dynamic.py): the Goal line gains a description of
+# the motion and of what costs simulated time. Listed before the colour/shape fixes in
+# TASK_PROMPT_FIXES so those still edit the new text ("red cube" -> "cube"/"object").
+_LIFT_GOAL = "Goal: pick up the red cube and lift it."
+
+
+def _lift_moving_fix(cm_per_s: int) -> list[tuple[str, str]]:
+    return [
+        (
+            _LIFT_GOAL,
+            _LIFT_GOAL
+            + f" The cube is moving: it slides across the table in a straight line, back and forth"
+            f" over a span of about 20 cm, at roughly {cm_per_s} cm per second, and it keeps moving"
+            " while the robot acts. Robot motions (goto_pose, open_gripper, close_gripper) take"
+            " simulated time (up to a few seconds each) during which the cube keeps moving;"
+            " perception calls (sample_grasp_pose) take no simulated time, so two perceptions with"
+            " no motion in between see the same cube position. Observe the cube at two different"
+            " times (for example before and after a robot motion) to estimate its direction and"
+            " speed, perceive it again right before grasping, and aim the grasp at where the cube"
+            " will be when the gripper arrives, not at where it was seen.",
+        )
+    ]
 # cube_putdown reuses the lift colour/shape fixes; its target-zone preset adds the marker to
 # the Goal line (applied first, table order, so the colour/shape fixes then edit it).
 _PUTDOWN_ZONE_FIX: list[tuple[str, str]] = [
@@ -186,20 +211,57 @@ _PUTDOWN_POT_SWAP_FIX: list[tuple[str, str]] = [
     ("The handle bars sit 0.13 m above the pot's bottom", "The (solid, block-shaped) handles sit 0.084 m above the pot's bottom"),
 ]
 
+# ----------------------- moving_target_* (variant_dynamic.py) -----------------------
+# Each task appends moving_target_sentence() to its Goal line (cube_lifting keeps the wording
+# its first sweeps ran with). Listed before the colour/shape fixes in TASK_PROMPT_FIXES so
+# those still edit the new text. Tasks whose start state cannot move (object in the hand,
+# nut on its peg, spill tasks whose only table object is the stain) have no entry.
+_STACK_GOAL = "Goal: Pick up the red cube and gently stack it on top of the green cube, then release it."
+_RESTACK_GOAL = "Goal: Gently place the red cube on top of the green cube and then open the gripper. Nothing should be dropped from a height."
+_NUT_GOAL = "Goal: grasp and insert the `brown square nut` onto the `brown square block`."
+_HANDOVER_GOAL = "Goal: Arm 0 should pick up the hammer, lift it, and hand it over to Arm 1."
+_TWO_ARM_LIFT_GOAL = "Goal: The two arms should coordinate to lift a pot."
+
+
+def _moving_fix(goal: str, subject: str, cm_per_s: int, extra: str = "") -> list[tuple[str, str]]:
+    return [(goal, goal + moving_target_sentence(subject, cm_per_s, extra=extra))]
+
+
+def _unstack_moving_fix(cm_per_s: int) -> list[tuple[str, str]]:
+    moving = _UNSTACK_GOAL.replace(
+        "clear of the red cube, then open the gripper. Leave the red cube where it is.",
+        "well clear of the red cube's whole path, then open the gripper. Do not push, lift or block the red cube.",
+    )
+    return [(_UNSTACK_GOAL, moving + moving_target_sentence(
+        "The stack is moving: the red cube, with the green cube riding on top of it,", cm_per_s,
+        extra="Put the green cube down where the sliding red cube cannot reach it.").replace("is moving: it slides", "slides"))]
+
+
+def _restack_moving_fix(cm_per_s: int) -> list[tuple[str, str]]:
+    return [(_RESTACK_GOAL, _RESTACK_GOAL + moving_target_sentence(
+        "The stack is moving: the red cube, with the green cube riding on top of it,", cm_per_s,
+        extra="Both cubes move together until you lift one off; whatever you set down on the table stays where you put it.").replace("is moving: it slides", "slides"))]
+
 TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
     "cube_stack": {
+        "moving_target_slow": _moving_fix(_STACK_GOAL, "The red cube", 3, "The green cube does not move."),
+        "moving_target_fast": _moving_fix(_STACK_GOAL, "The red cube", 6, "The green cube does not move."),
         "color_shift_mild": _STACK_COLOR_FIX,
         "color_shift_strong": _STACK_COLOR_FIX,
         "compound_hard": _STACK_COLOR_FIX,
         "target_object_swap": _STACK_COLOR_FIX + _STACK_SHAPE_FIX,
     },
     "cube_restack": {
+        "moving_target_slow": _restack_moving_fix(3),
+        "moving_target_fast": _restack_moving_fix(6),
         "color_shift_mild": _RESTACK_COLOR_FIX,
         "color_shift_strong": _RESTACK_COLOR_FIX,
         "compound_hard": _RESTACK_COLOR_FIX,
         "target_object_swap": _RESTACK_COLOR_FIX + _RESTACK_SHAPE_FIX,
     },
     "cube_unstack": {
+        "moving_target_slow": _unstack_moving_fix(3),
+        "moving_target_fast": _unstack_moving_fix(6),
         "unstack_3_cubes": _UNSTACK_TOWER_FIX,
         "color_shift_mild": _UNSTACK_COLOR_FIX,
         "color_shift_strong": _UNSTACK_COLOR_FIX,
@@ -207,6 +269,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "target_object_swap": _UNSTACK_SHAPE_FIX,
     },
     "cube_lifting": {
+        "moving_target_slow": _lift_moving_fix(3),
+        "moving_target_fast": _lift_moving_fix(6),
         "color_shift_mild": _LIFT_COLOR_FIX,
         "color_shift_strong": _LIFT_COLOR_FIX,
         "compound_hard": _LIFT_COLOR_FIX,
@@ -220,6 +284,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "target_object_swap": _LIFT_SHAPE_FIX,
     },
     "nut_assembly": {
+        "moving_target_slow": _moving_fix(_NUT_GOAL, "The brown square nut", 3, "The pegs do not move."),
+        "moving_target_fast": _moving_fix(_NUT_GOAL, "The brown square nut", 6, "The pegs do not move."),
         "color_shift_mild": _NUT_COLOR_FIX,
         "color_shift_strong": _NUT_COLOR_FIX,
         "compound_hard": _NUT_COLOR_FIX,
@@ -245,11 +311,17 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "harder_spill": _SPREAD_TWO_REGIONS_FIX,
     },
     "two_arm_handover": {
+        "moving_target_slow": _moving_fix(_HANDOVER_GOAL, "The hammer", 3),
+        "moving_target_fast": _moving_fix(_HANDOVER_GOAL, "The hammer", 6),
         "target_object_swap": _HANDOVER_SHAPE_FIX,
     },
     "two_arm_handback": {
         "target_object_swap": _HANDOVER_SHAPE_FIX,
         "harder_handover": [("at least 0.10 m above the table", "at least 0.16 m above the table")],
+    },
+    "two_arm_lift": {
+        "moving_target_slow": _moving_fix(_TWO_ARM_LIFT_GOAL, "The pot", 3),
+        "moving_target_fast": _moving_fix(_TWO_ARM_LIFT_GOAL, "The pot", 6),
     },
     "two_arm_putdown": {
         "target_object_swap": _PUTDOWN_POT_SWAP_FIX,

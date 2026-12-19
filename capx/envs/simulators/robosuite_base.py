@@ -73,6 +73,9 @@ class RobosuiteBaseEnv(BaseEnv):
         # Control state
         self._current_joints = np.zeros(7, dtype=np.float64)
         self._gripper_fraction = 1.0  # 1.0 = open, 0.0 = closed
+        # True once the sim stepped without re-rendering the camera observables (every step
+        # while no video is recorded): robosuite then keeps serving the last rendered images.
+        self._images_stale = False
 
     def _init_robot_links(self) -> None:
         """Initialize robot link indices and base transforms. Call after robosuite_env is created."""
@@ -136,6 +139,19 @@ class RobosuiteBaseEnv(BaseEnv):
             self.robosuite_env.step(sliced)
         else:
             self.robosuite_env.step(sliced, skip_render_images=True)
+        self._images_stale = not need_render
+
+    def refresh_images_if_stale(self) -> None:
+        """Re-render the camera observables if the sim stepped since they were last rendered.
+
+        robosuite only renders images inside `step` when asked to, and `_do_robosuite_step`
+        skips that whenever no video frame is due, so without this a `get_observation` right
+        after a motion returns the image from before it. Static tasks barely notice (the
+        scene only changes where the arm went); a moving-object task would perceive a frozen
+        object. Envs whose observation must be current call this first."""
+        if self._images_stale:
+            self.robosuite_env._update_observables(force=True)
+            self._images_stale = False
 
     def _step_once(self) -> None:
         """Execute one simulation step with current control state."""
@@ -206,6 +222,12 @@ class RobosuiteBaseEnv(BaseEnv):
 
             steps += 1
             self._sim_step_count += 1
+
+    def get_current_time_s(self) -> float:
+        """Simulated time since the last reset, in seconds (control steps / control
+        frequency; the same clock as FrankaLiberoEnv.get_current_time_s). Perception and
+        LLM calls do not advance it, only robot motion does."""
+        return self._sim_step_count / float(self.robosuite_env.control_freq)
 
     def step(self, action: Any) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         """Low-level step - not typically called directly in code execution mode."""

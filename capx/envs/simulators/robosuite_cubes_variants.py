@@ -27,6 +27,7 @@ from robosuite.utils.placement_samplers import UniformRandomSampler
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
+from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin
 from capx.envs.simulators.variants_common import VariantMixin
 
 # Object classes usable as a visually-similar swap for cubeA, or as task-irrelevant distractors.
@@ -76,9 +77,14 @@ VARIATIONS: dict[str, dict[str, Any]] = {
 
 VARIATIONS.update(CAMERA_ORBIT_PRESETS)
 VARIATIONS.update(ACTION_NOISE_PRESETS)
+# Dynamic-task presets (variant_dynamic.py): the picked cube (cubeA) slides across the table
+# on a hidden carrier at 0.03 / 0.06 m/s; cubeB (and cubeC) stay where they were placed.
+# Composable with the presets above; a difficulty knob like stack_3_cubes, not a perception
+# perturbation.
+VARIATIONS.update(MOVING_TARGET_PRESETS)
 
 
-class StackVariants(VariantMixin, Stack):
+class StackVariants(MovingTargetMixin, VariantMixin, Stack):
     """Stack with composable, independently-toggleable perturbations for robustness eval.
 
         - color_tint (4-tuple): rgba tint multiplier applied to cubeA/cubeB's material(s).
@@ -105,6 +111,8 @@ class StackVariants(VariantMixin, Stack):
     OBS_CAMERA = "robot0_robotview"
     CANONICAL_PROMPT = CANONICAL_PROMPT
     PROMPT_PARAPHRASES = PROMPT_PARAPHRASES
+    # moving_target_* presets carry the picked cube (variant_dynamic.py); the base cube is static.
+    MOVING_TARGET_ATTR = "cubeA"
 
     def __init__(
         self,
@@ -136,6 +144,9 @@ class StackVariants(VariantMixin, Stack):
         self._apply_object_position_bias()
         self._add_distractors()
         self._add_third_cube()
+        # Last: the carrier needs the final cubeA object (after a swap) and the assembled
+        # worldbody.
+        self._install_moving_target()
 
     # Matches FrankaRobosuiteCubesLowLevel's existing sampling range (robosuite_cubes.py), which
     # is wider than upstream Stack's own internal default ([-0.08, 0.08] on both axes). Applied
@@ -297,6 +308,17 @@ class StackVariants(VariantMixin, Stack):
             self.sim.model.body_name2id(self.cubeC.root_body) if self.cubeC is not None else None
         )
 
+    def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
+        """Things the sliding cubeA must not run into: the base cube(s) and any distractor.
+        Radii are the obstacle's half-diagonal plus cubeA's own (0.028 m for a 4 cm cube, both
+        may be yawed); the carrier adds its 2 cm margin on top."""
+        obstacles: list[tuple[Any, float]] = [(self.sim.data.body_xpos[self.cubeB_body_id][:2], 0.045)]
+        if self.cubeC_body_id is not None:
+            obstacles.append((self.sim.data.body_xpos[self.cubeC_body_id][:2], 0.045))
+        # Distractor cylinders have radius 2 cm.
+        obstacles.extend((self.sim.data.body_xpos[bid][:2], 0.035) for bid in self._distractor_body_ids)
+        return obstacles
+
     # ----------------------- Difficulty override -----------------------
 
     def _check_success(self) -> bool:
@@ -435,6 +457,7 @@ class FrankaRobosuiteCubesVariantsLowLevel(RobosuiteBaseEnv):
             self.robosuite_env.sim.forward()
             self.robosuite_env.sim.step()
             self._set_gripper(1.0)
+        self._images_stale = True  # the raw settle steps above bypass the renderer
 
         robosuite_obs = self.robosuite_env._get_observations()
         self._current_joints = np.array(robosuite_obs["robot0_joint_pos"], dtype=np.float64)
@@ -492,6 +515,8 @@ class FrankaRobosuiteCubesVariantsLowLevel(RobosuiteBaseEnv):
         return self.robosuite_env._check_success()
 
     def get_observation(self) -> dict[str, Any]:
+        # cubeA may have moved since the camera was last rendered (moving_target_*).
+        self.refresh_images_if_stale()
         robosuite_obs = self.robosuite_env._get_observations()
         pose_dict = self._cube_pose_dict(robosuite_obs)
         cube_pose_array = np.stack(

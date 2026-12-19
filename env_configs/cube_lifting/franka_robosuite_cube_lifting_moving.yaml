@@ -1,0 +1,52 @@
+# Usage: uv run capx/envs/launch.py --config-path env_configs/cube_lifting/franka_robosuite_cube_lifting_moving.yaml
+#
+# Dynamic variant of the cube_lifting task: the cube slides across the table on a hidden
+# carrier (capx/envs/simulators/variant_dynamic.py, after LIBERO-Dynamic) while the robot
+# acts. Same LiftVariants env as franka_robosuite_cube_lifting_variants.yaml; the preset is
+# `low_level.variation`:
+#   moving_target_slow   0.03 m/s (this file's default)
+#   moving_target_fast   0.06 m/s
+# Both compose with the other cube_lifting presets ("moving_target_slow+lighting_dim").
+# The prompt below is what capx.envs.simulators.variant_prompts.resolve_prompt("cube_lifting",
+# "moving_target_slow") returns; for moving_target_fast change "3 cm per second" to "6 cm
+# per second" (the sweep scripts' yaml-patching step does this for you).
+
+env:
+  _target_: capx.envs.tasks.franka.franka_lift.FrankaLiftCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level:
+      _target_: capx.envs.simulators.robosuite_cube_lift_variants.FrankaRobosuiteCubeLiftVariantsLowLevel
+      privileged: false
+      enable_render: true
+      variation: moving_target_slow
+    privileged: false
+    apis:
+      - FrankaControlApi
+    prompt: |
+      You are controlling a Franka Emika robot with API described below.
+      Goal: pick up the red cube and lift it. The cube is moving: it slides across the table in a straight line, back and forth over a span of about 20 cm, at roughly 3 cm per second, and it keeps moving while the robot acts. Robot motions (goto_pose, open_gripper, close_gripper) take simulated time (up to a few seconds each) during which the cube keeps moving; perception calls (sample_grasp_pose) take no simulated time, so two perceptions with no motion in between see the same cube position. Observe the cube at two different times (for example before and after a robot motion) to estimate its direction and speed, perceive it again right before grasping, and aim the grasp at where the cube will be when the gripper arrives, not at where it was seen.
+      You may write python code comments for reasoning but ONLY write the executable Python code and do not write it in code fences.
+      The functions (APIs) below are already imported to the environment. If you want to use numpy, you need to import it explicitly.
+
+api_servers:
+  - _target_: capx.serving.launch_sam3_server.main
+    device: cuda
+    port: 8114
+    host: 127.0.0.1
+
+  - _target_: capx.serving.launch_contact_graspnet_server.main
+    port: 8115
+    host: 127.0.0.1
+
+  - _target_: capx.serving.launch_pyroki_server.main
+    port: 8116
+    host: 127.0.0.1
+    robot: panda_description
+    target_link: panda_hand
+
+record_video: true
+output_dir: ./outputs/franka_robosuite_cube_lifting_moving
+
+trials: 100
+num_workers: 12

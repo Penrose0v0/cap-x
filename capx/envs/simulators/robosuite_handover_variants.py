@@ -42,6 +42,7 @@ from capx.envs.simulators.variant_camera import (
     capture_camera_reference,
 )
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
+from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin
 from capx.envs.simulators.variants_common import VariantMixin
 from capx.utils.camera_utils import obs_get_rgb
 from capx.utils.depth_utils import depth_color_to_pointcloud
@@ -127,9 +128,14 @@ VARIATIONS: dict[str, dict[str, Any]] = {
 
 VARIATIONS.update(CAMERA_ORBIT_PRESETS)
 VARIATIONS.update(ACTION_NOISE_PRESETS)
+# Dynamic-task presets (variant_dynamic.py): the hammer slides along the table on a hidden
+# carrier at 0.03 / 0.06 m/s while the arms act. Composable with the presets above; a
+# difficulty knob like harder_handover, not a perception perturbation. two_arm_handback
+# (robosuite_handback_variants.py) filters them out: its hammer starts in Arm 1's hand.
+VARIATIONS.update(MOVING_TARGET_PRESETS)
 
 
-class TwoArmHandoverVariants(VariantMixin, TwoArmHandover):
+class TwoArmHandoverVariants(MovingTargetMixin, VariantMixin, TwoArmHandover):
     """TwoArmHandover with composable, independently-toggleable perturbations for robustness eval.
 
         - color_tint (4-tuple): rgba tint multiplier applied to the hammer's material(s)
@@ -160,6 +166,7 @@ class TwoArmHandoverVariants(VariantMixin, TwoArmHandover):
     OBS_CAMERA = None  # the capx wrapper pins agentview itself and applies the camera orbit there
     CANONICAL_PROMPT = CANONICAL_PROMPT
     PROMPT_PARAPHRASES = PROMPT_PARAPHRASES
+    MOVING_TARGET_ATTR = "hammer"  # moving_target_* presets carry the hammer (variant_dynamic.py)
 
     def __init__(
         self,
@@ -211,6 +218,9 @@ class TwoArmHandoverVariants(VariantMixin, TwoArmHandover):
         # which sampler object (plain or composite sub-sampler) currently owns the hammer.
         self._add_distractors()
         self._apply_object_position_bias()
+        # Last: the carrier needs the final hammer object (after a mallet swap) and the
+        # assembled worldbody.
+        self._install_moving_target()
 
     def _load_model_with_swap(self, swap_target: str) -> None:
         """Reproduces TwoArmHandover._load_model, substituting the hammer's shape/color.
@@ -431,6 +441,58 @@ class TwoArmHandoverVariants(VariantMixin, TwoArmHandover):
         self.placement_initializer = composite
 
     # ----------------------- Sim references / reset -----------------------
+
+    # moving_target_* presets. The hammer lies along world x (the sampler's fixed pi/2 rotation
+    # about y), so a sweep along x slides it along its own handle; the table is only 0.3 m wide
+    # in y, so the rejection sampler below ends up with directions within a few tens of degrees
+    # of the x axis.
+    _MOVING_TARGET_ATTEMPTS = 256
+
+    def _install_moving_target(self) -> None:
+        super()._install_moving_target()
+        if self.moving_target is None:
+            return
+        # MovingTargetCarrier.install puts the slab body at world xy (0, 0), the table centre of
+        # every single-arm task; here the table is centred on table_offset (y = -0.45 m), so the
+        # slab would lie off the table with only its edge under the hammer. Re-centre it: the
+        # slide joints (and the trajectory written to them) are relative to the body origin.
+        body = find_elements(root=self.model.worldbody, tags="body", attribs={"name": self.moving_target.name}, return_first=True)
+        pos = [float(v) for v in body.get("pos").split()]
+        body.set("pos", array_to_string([self.table_offset[0], self.table_offset[1], pos[2]]))
+
+    def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
+        # A distractor cylinder (radius 2 cm) sits in x [-0.35, -0.25] of the table, off the
+        # handle-tip end of the hammer (the tip points to world -x); the carrier's clearance
+        # test is on the hammer's centre, so the obstacle radius carries the handle's half
+        # length (the tip must not reach the cylinder). Not always satisfiable: a hammer
+        # spawned at x = -0.1 sweeping 20 cm reaches -0.2, its tip -0.32; the carrier then
+        # keeps the least bad direction (clearance_m < 0 in moving_target_status()).
+        if not getattr(self, "distractor_objects", None):
+            return []
+        half_length = float(self.hammer.handle_length) / 2.0
+        return [
+            (self.sim.data.body_xpos[self.sim.model.body_name2id(obj.root_body)][:2], 0.02 + half_length)
+            for obj in self.distractor_objects
+        ]
+
+    def _reset_internal(self) -> None:
+        # MovingTargetMixin._reset_internal keeps the sweep inside `table_full_size`, but
+        # TwoArmHandover's arena is `table_true_size` (y shrunk to a quarter: a 0.8 x 0.3 m bridge
+        # between the arms, centred on table_offset) while table_full_size is only used to place
+        # the robot bases. Skip the mixin's version of the carrier reset and run it with the true
+        # table and more direction draws (few directions fit a 20 cm sweep on a 30 cm wide table).
+        super(MovingTargetMixin, self)._reset_internal()
+        if self.moving_target is not None:
+            self.sim.forward()
+            self.moving_target.reset(
+                self.sim,
+                self.rng,
+                start_xy=self._moving_target_start_xy(),
+                obstacles=self._moving_target_obstacles(),
+                attempts=self._MOVING_TARGET_ATTEMPTS,
+                table_center_xy=np.asarray(self.table_offset, dtype=np.float64)[:2],
+                table_half_xy=np.asarray(self.table_true_size, dtype=np.float64)[:2] / 2.0,
+            )
 
 
 class RobosuiteHandoverVariantsEnv(RobosuiteBaseEnv):

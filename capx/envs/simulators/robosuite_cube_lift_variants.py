@@ -34,6 +34,7 @@ from robosuite.utils.placement_samplers import UniformRandomSampler
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
+from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin
 from capx.envs.simulators.variants_common import VariantMixin
 
 # Object classes usable as a visually-similar swap for the lift cube, or as task-irrelevant
@@ -90,9 +91,13 @@ VARIATIONS: dict[str, dict[str, Any]] = {
 
 VARIATIONS.update(CAMERA_ORBIT_PRESETS)
 VARIATIONS.update(ACTION_NOISE_PRESETS)
+# Dynamic-task presets (variant_dynamic.py): the cube slides across the table on a hidden
+# carrier at 0.03 / 0.06 m/s. Composable with the presets above; a difficulty knob like
+# lift_higher, not a perception perturbation.
+VARIATIONS.update(MOVING_TARGET_PRESETS)
 
 
-class LiftVariants(VariantMixin, Lift):
+class LiftVariants(MovingTargetMixin, VariantMixin, Lift):
     """Lift with composable, independently-toggleable perturbations for robustness eval.
 
         - color_tint (4-tuple): rgba tint multiplier applied to the cube's material(s).
@@ -121,6 +126,7 @@ class LiftVariants(VariantMixin, Lift):
     OBS_CAMERA = "robot0_robotview"
     CANONICAL_PROMPT = CANONICAL_PROMPT
     PROMPT_PARAPHRASES = PROMPT_PARAPHRASES
+    MOVING_TARGET_ATTR = "cube"  # moving_target_* presets carry the lift cube (variant_dynamic.py)
 
     # Matches Lift's own internal default sampling range. Unlike Stack, capx's
     # FrankaRobosuiteCubeLiftLowLevel never constructs a custom placement_initializer, so there
@@ -157,6 +163,9 @@ class LiftVariants(VariantMixin, Lift):
         self._apply_robot_offset()
         self._apply_object_position_bias()
         self._add_distractors()
+        # Last: the carrier needs the final cube object (after a swap) and the assembled
+        # worldbody.
+        self._install_moving_target()
 
     def _load_model_with_swap(self, swap_target: str) -> None:
         """Reproduces Lift._load_model, substituting the cube's class for a visually-similar object.
@@ -276,6 +285,10 @@ class LiftVariants(VariantMixin, Lift):
         )
 
     # ----------------------- Sim references / reset -----------------------
+
+    def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
+        # A distractor cylinder (radius 2 cm) must not be run over by the moving cube.
+        return [(self.sim.data.body_xpos[bid][:2], 0.03) for bid in self._distractor_body_ids]
 
     def _reset_variant_extras(self) -> None:
         if not self.deterministic_reset and self._distractor_sampler is not None:
@@ -426,6 +439,7 @@ class FrankaRobosuiteCubeLiftVariantsLowLevel(RobosuiteBaseEnv):
             self.robosuite_env.sim.forward()
             self.robosuite_env.sim.step()
             self._set_gripper(1.0)
+        self._images_stale = True  # the raw settle steps above bypass the renderer
 
         robosuite_obs = self.robosuite_env._get_observations()
         self._current_joints = np.array(robosuite_obs["robot0_joint_pos"], dtype=np.float64)
@@ -478,6 +492,8 @@ class FrankaRobosuiteCubeLiftVariantsLowLevel(RobosuiteBaseEnv):
 
     def get_observation(self) -> dict[str, Any]:
         """Get observation in FrankaPickPlaceLowLevel format."""
+        # The cube may have moved since the camera was last rendered (moving_target_*).
+        self.refresh_images_if_stale()
         robosuite_obs = self.robosuite_env._get_observations()
         pose_dict = self._cube_pose_dict(robosuite_obs)
         cube_pose_array = np.stack(

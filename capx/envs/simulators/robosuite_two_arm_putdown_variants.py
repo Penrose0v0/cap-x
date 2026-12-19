@@ -45,6 +45,7 @@ import mujoco
 import numpy as np
 import robosuite.utils.transform_utils as T
 
+from capx.envs.simulators.variant_dynamic import is_moving_target_preset
 from capx.envs.simulators.robosuite_two_arm_lift_variants import (
     VARIATIONS as _LIFT_VARIATIONS,
     RobosuiteTwoArmLiftVariantsEnv,
@@ -83,8 +84,13 @@ PROMPT_PARAPHRASES = [
     "Lower the pot the arms are holding until it rests on the table, release both handles and move the arms clear.",
 ]
 
+# two_arm_lift's own difficulty knobs are dropped: harder_lift (it changes lift's success
+# check), and the moving_target_* presets (the pot starts in both hands here and cannot be
+# carried by the hidden slab).
 VARIATIONS: dict[str, dict[str, Any]] = {
-    name: cfg for name, cfg in _LIFT_VARIATIONS.items() if name != "harder_lift"
+    name: cfg
+    for name, cfg in _LIFT_VARIATIONS.items()
+    if name != "harder_lift" and not is_moving_target_preset(name)
 }
 
 

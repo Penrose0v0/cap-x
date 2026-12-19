@@ -51,6 +51,7 @@ from robosuite.utils.placement_samplers import SequentialCompositeSampler, Unifo
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
+from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin
 from capx.envs.simulators.variants_common import VariantMixin
 from capx.utils.camera_utils import obs_get_rgb
 from capx.utils.depth_utils import depth_color_to_pointcloud
@@ -127,9 +128,14 @@ VARIATIONS: dict[str, dict[str, Any]] = {
 
 VARIATIONS.update(CAMERA_ORBIT_PRESETS)
 VARIATIONS.update(ACTION_NOISE_PRESETS)
+# Dynamic-task presets (variant_dynamic.py): the pot slides across the table on a hidden
+# carrier at 0.03 / 0.06 m/s, so both arms have to intercept the handles. Composable with
+# the presets above; a difficulty knob like harder_lift, not a perception perturbation.
+# two_arm_putdown (the pot starts in both hands) filters them out of its own table.
+VARIATIONS.update(MOVING_TARGET_PRESETS)
 
 
-class TwoArmLiftVariants(VariantMixin, TwoArmLift):
+class TwoArmLiftVariants(MovingTargetMixin, VariantMixin, TwoArmLift):
     """TwoArmLift with composable, independently-toggleable perturbations for robustness eval.
 
         - color_tint (4-tuple): rgba tint multiplier applied to the pot's material(s).
@@ -165,6 +171,10 @@ class TwoArmLiftVariants(VariantMixin, TwoArmLift):
     OBS_CAMERA = "agentview"
     CANONICAL_PROMPT = CANONICAL_PROMPT
     PROMPT_PARAPHRASES = PROMPT_PARAPHRASES
+    # moving_target_* presets carry the pot (variant_dynamic.py). PotWithHandlesObject is a
+    # CompositeObject: its contact_geoms are the body walls, bottom and handle bars, all
+    # children of the one root body, so the slab under the bottom plate drags the whole pot.
+    MOVING_TARGET_ATTR = "pot"
 
     def __init__(
         self,
@@ -201,6 +211,9 @@ class TwoArmLiftVariants(VariantMixin, TwoArmLift):
         self._apply_robot_offset()
         self._apply_object_position_bias()
         self._add_distractors()
+        # Last: the carrier needs the final pot object (after a config swap) and the assembled
+        # worldbody.
+        self._install_moving_target()
 
     # Matches TwoArmLift's own default sampler range ([-0.03, 0.03] on both axes). Applied
     # unconditionally so variation="baseline" reproduces the vanilla task's placement exactly.
@@ -347,6 +360,13 @@ class TwoArmLiftVariants(VariantMixin, TwoArmLift):
         self.placement_initializer = composite
 
     # ----------------------- Sim references / reset -----------------------
+
+    def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
+        # A distractor cylinder (radius 2 cm) must not be hit by the moving pot; the pot's
+        # outline reaches horizontal_radius beyond the centre the carrier moves (its own
+        # handles), so that is added to the obstacle's radius.
+        reach = float(self.pot.horizontal_radius)
+        return [(self.sim.data.body_xpos[bid][:2], 0.02 + reach) for bid in self._distractor_body_ids]
 
     # ----------------------- Difficulty override -----------------------
 
@@ -856,6 +876,10 @@ class RobosuiteTwoArmLiftVariantsEnv(RobosuiteBaseEnv):
 
     def get_observation(self) -> dict[str, Any]:
         """Get observation in FrankaPickPlaceLowLevel format."""
+        # The pot may have moved since the camera was last rendered (moving_target_*). The
+        # motion primitives above step robosuite without skip_render_images, so the images are
+        # normally current; this covers any step path that marks them stale.
+        self.refresh_images_if_stale()
         robosuite_obs = self.robosuite_env._get_observations()
         pose_dict = self._pot_pose_dict(robosuite_obs)
 

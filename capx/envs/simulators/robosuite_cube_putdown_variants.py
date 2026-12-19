@@ -36,6 +36,7 @@ from robosuite.utils.mjcf_utils import new_body, new_geom
 import robosuite.utils.transform_utils as T
 
 from capx.envs.simulators.in_hand_reset import grasp_object_in_hand, yaw_matrix
+from capx.envs.simulators.variant_dynamic import is_moving_target_preset
 from capx.envs.simulators.robosuite_cube_lift_variants import (
     VARIATIONS as _LIFT_VARIATIONS,
     FrankaRobosuiteCubeLiftVariantsLowLevel,
@@ -99,8 +100,13 @@ PROMPT_PARAPHRASES = [
     "Lower the grasped cube onto the table surface, release it and lift the hand clear. Quaternions are WXYZ.",
 ]
 
+# cube_lifting's own difficulty knobs are dropped: lift_higher, and the moving_target_*
+# presets (the cube starts in the hand here, and the put-down check wants it on the table,
+# not on the hidden carrier).
 VARIATIONS: dict[str, dict[str, Any]] = {
-    name: cfg for name, cfg in _LIFT_VARIATIONS.items() if name != "lift_higher"
+    name: cfg
+    for name, cfg in _LIFT_VARIATIONS.items()
+    if name != "lift_higher" and not is_moving_target_preset(name)
 }
 VARIATIONS["putdown_target_zone"] = {"target_zone": True}
 

@@ -51,6 +51,7 @@ from robosuite.utils.transform_utils import quat_multiply
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
+from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin
 from capx.envs.simulators.variants_common import VariantMixin
 
 
@@ -293,9 +294,14 @@ VARIATIONS: dict[str, dict[str, Any]] = {
 
 VARIATIONS.update(CAMERA_ORBIT_PRESETS)
 VARIATIONS.update(ACTION_NOISE_PRESETS)
+# Dynamic-task presets (variant_dynamic.py): the bottom cube of the start stack (red cubeA)
+# slides across the table on a hidden carrier at 0.03 / 0.06 m/s; the cube(s) stacked on it
+# ride along through their own friction. Composable with the presets above. cube_unstack
+# builds its table from this one and inherits them.
+VARIATIONS.update(MOVING_TARGET_PRESETS)
 
 
-class RestackVariants(VariantMixin, Stack):
+class RestackVariants(MovingTargetMixin, VariantMixin, Stack):
     """cube_restack (Stack + pre-stacked initial condition) with composable,
     independently-toggleable perturbations for robustness eval.
 
@@ -320,6 +326,9 @@ class RestackVariants(VariantMixin, Stack):
           (cubeA on cubeB on cubeC). A difficulty knob, not a perturbation -- see
           `reward()`/`_check_success()` overrides below and
           FrankaRobosuiteCubesRestackVariantsLowLevel's wrapper-level "secondary check".
+        - moving_target (dict, via the moving_target_* presets): the bottom cube of the start
+          stack (cubeA) is carried across the table by variant_dynamic.py's hidden slab; the
+          cube on top rides along. See MovingTargetMixin.
 
     Pick one of the ~10 named presets in `VARIATIONS` via `variation`, optionally layering
     ad-hoc tweaks via `variation_overrides`.
@@ -417,6 +426,25 @@ class RestackVariants(VariantMixin, Stack):
         self._apply_robot_offset()
         self._apply_object_position_bias()
         self._add_distractors()
+        # Last: the carrier needs the final bottom-cube object and the assembled worldbody.
+        self._install_moving_target()
+
+    # ----------------------- moving_target_* presets -----------------------
+
+    def _moving_target_object(self) -> Any:
+        # The bottom cube of the start stack (StackedObjectRandomSampler puts cubeB on cubeA).
+        # Whatever rests on it rides along through friction, so the whole stack moves.
+        return self.cubeA
+
+    def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
+        # Nothing else is on the table in the base task; a distractor cylinder (radius 2 cm) or
+        # the separately placed blue cubeC of stack_3_cubes must not be run over by the stack
+        # (half-diagonal of a 4 cm cube 2.8 cm, plus the riding cube's 1 cm offset).
+        obstacles = [(self.sim.data.body_xpos[bid][:2], 0.03) for bid in self._distractor_body_ids]
+        # Only restack's side cube: cube_unstack's cubeC (tower_3_cubes) is part of the moving tower.
+        if self.variation_config.get("stack_3_cubes") and getattr(self, "cubeC_body_id", None) is not None:
+            obstacles.append((self.sim.data.body_xpos[self.cubeC_body_id][:2], 0.045))
+        return obstacles
 
     def _apply_object_position_bias(self) -> None:
         pos_cfg = self.variation_config.get("object_position_bias")
@@ -642,6 +670,7 @@ class FrankaRobosuiteCubesRestackVariantsLowLevel(RobosuiteBaseEnv):
             self.robosuite_env.sim.forward()
             self.robosuite_env.sim.step()
             self._set_gripper(1.0)
+        self._images_stale = True  # the raw settle steps above bypass the renderer
 
         info = {"task_prompt": self.robosuite_env.get_ep_meta()["lang"]}
         return obs, info
@@ -756,6 +785,8 @@ class FrankaRobosuiteCubesRestackVariantsLowLevel(RobosuiteBaseEnv):
             return False
 
     def get_observation(self) -> dict[str, Any]:
+        # The stack may have moved since the camera was last rendered (moving_target_*).
+        self.refresh_images_if_stale()
         robosuite_obs = self.robosuite_env._get_observations()
         pose_dict = self._cube_pose_dict(robosuite_obs)
         cube_pose_array = np.stack(

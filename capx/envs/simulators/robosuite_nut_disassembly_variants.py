@@ -35,6 +35,7 @@ from capx.envs.simulators.robosuite_nut_assembly_variants import (
     FrankaRobosuiteNutAssemblyVariantsLowLevel,
     NutAssemblyVariants,
 )
+from capx.envs.simulators.variant_dynamic import is_moving_target_preset
 
 NUT_HALF_THICKNESS_M = 0.01
 # Centre of a flat nut resting on the table is table + 0.010; 5 mm slack for contact
@@ -77,8 +78,11 @@ PROMPT_PARAPHRASE_TEMPLATES = [
 ]
 
 # Same preset table as nut_assembly; `both_nuts` (both nuts start on their pegs, both must
-# come off) is this task's difficulty preset too.
-VARIATIONS: dict[str, dict[str, Any]] = dict(_ASSEMBLY_VARIATIONS)
+# come off) is this task's difficulty preset too. The moving_target_* presets are dropped:
+# the nut starts seated on a fixed peg and cannot slide.
+VARIATIONS: dict[str, dict[str, Any]] = {
+    name: cfg for name, cfg in _ASSEMBLY_VARIATIONS.items() if not is_moving_target_preset(name)
+}
 
 
 class NutDisassemblyVariants(NutAssemblyVariants):
