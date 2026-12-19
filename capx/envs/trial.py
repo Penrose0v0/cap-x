@@ -502,6 +502,20 @@ def _query_initial_code(
 # Multi-turn decision handling
 # ---------------------------------------------------------------------------
 
+def _sim_budget_line(env: CodeExecutionEnvBase) -> str | None:
+    """"[sim] steps used: X / Y" for a robosuite-backed env, else None.
+
+    The robosuite horizon is the episode's whole step budget, shared by every code turn;
+    once it is used up every further robot action fails with "terminated episode".
+    """
+    rs_env = getattr(getattr(env, "low_level_env", None), "robosuite_env", None)
+    timestep = getattr(rs_env, "timestep", None)
+    horizon = getattr(rs_env, "horizon", None)
+    if timestep is None or not horizon:
+        return None
+    return f"[sim] simulation steps used so far: {int(timestep)} of {int(horizon)}"
+
+
 def _handle_multi_turn_step(
     env: CodeExecutionEnvBase,
     obs: dict[str, Any],
@@ -538,9 +552,13 @@ def _handle_multi_turn_step(
     use_wrist = config.get("use_wrist_camera", False)
 
     executed_code = "\n".join(code_blocks[:code_block_idx])
+    console_stdout = info_step["stdout"]
+    budget_line = _sim_budget_line(env)
+    if budget_line:
+        console_stdout = console_stdout.rstrip("\n") + ("\n" if console_stdout else "") + budget_line
     complete_multi_turn_prompt = multi_turn_prompt.format(
         executed_code=executed_code,
-        console_stdout=info_step["stdout"],
+        console_stdout=console_stdout,
         console_stderr=info_step["stderr"],
     )
 
@@ -777,6 +795,7 @@ def _run_single_trial(
         and hasattr(env, "get_video_frame_count")
     )
 
+    turn_io_history: list[tuple[int, str, str]] = []
     while code_block_idx < len(code_blocks) and code_block_idx <= MULTITURN_LIMIT:
         code = code_blocks[code_block_idx]
         code_block_idx += 1
@@ -799,6 +818,13 @@ def _run_single_trial(
             })
 
         obs = obs_next
+        turn_io_history.append((code_block_idx, info_step.get("stdout", ""), info_step.get("stderr", "")))
+
+        if terminated:
+            # reward 1.0: the task is done. Stop here so a later turn cannot undo a success
+            # (earlier multi-turn sweeps kept going and lost successes that way).
+            print("Task succeeded (reward 1.0); ending the episode")
+            break
 
         # Multi-turn decision
         if multi_turn_prompt:
@@ -899,12 +925,28 @@ def _run_single_trial(
     if sandbox_rc_override is not None:
         info_step["sandbox_rc"] = sandbox_rc_override
 
+    # The loop breaks before a turn's stderr reaches stderr_history when the episode ends
+    # (e.g. "executing action in terminated episode"), so add the final one here.
+    if info_step["stderr"] and (not stderr_history or stderr_history[-1] != info_step["stderr"]):
+        stderr_history.append(info_step["stderr"])
     stderr = "\n\n".join(stderr_history) if stderr_history else info_step["stderr"]
     log_lines = _build_log_lines(
         final_code, info_step, reward, terminated, truncated,
         num_regenerations, num_finishes, num_code_blocks,
         stderr_override=stderr,
     )
+    if len(turn_io_history) > 1:
+        log_lines.append("-" * 100)
+        log_lines.append("Per-turn console output:")
+        for block_no, turn_stdout, turn_stderr in turn_io_history:
+            log_lines.append(f"--- after code block {block_no} --- stdout:")
+            log_lines.append(turn_stdout.rstrip("\n"))
+            if turn_stderr:
+                log_lines.append(f"--- after code block {block_no} --- stderr:")
+                log_lines.append(turn_stderr.rstrip("\n"))
+    budget_line = _sim_budget_line(env)
+    if budget_line:
+        log_lines.append(budget_line)
 
     code_path = _save_trial_artifacts(
         config, trial, info_step["sandbox_rc"], reward,

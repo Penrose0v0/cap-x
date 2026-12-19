@@ -13,11 +13,17 @@ from capx.envs.tasks.base import CodeExecutionEnvBase
 # allowing code fences
 PROMPT = """
 You are controlling a Franka Emika robot with API described below.
-Goal: grasp and insert the `brown square nut` onto the `brown square block`.
-Note that you would grasp the nut by its handle. You can try language query `extruded handle of the brown square nut` to get a good grasp at the handle.
-The brown square nut and the extruded handle of the brown square nut are part of the same rigid body.
-The grasp pose query for 'extruded handle of the brown square nut' returns an end-effector pose expressed in world frame, located on the handle region.
-The nut's object center pose obtained via 'white hollow center of the brown square nut' and the handle grasp pose obtained via 'extruded handle of the brown square nut' have a fixed rigid transform, which must be applied correctly when inserting the nut onto the peg.
+Goal: grasp and insert the `brown square nut` onto the `square peg`.
+Note that you would grasp the nut by its handle. You can try language query `rectangular handle of the brown square nut` to get a good grasp at the handle.
+The brown square nut and the rectangular handle of the brown square nut are part of the same rigid body.
+The grasp pose query for 'rectangular handle of the brown square nut' returns an end-effector pose expressed in the robot base frame, located on the handle region.
+The nut's center obtained via get_object_pose('hole in the brown square nut') and the handle grasp pose obtained via 'rectangular handle of the brown square nut' have a fixed rigid transform, which must be applied correctly when inserting the nut onto the peg. Measure it while the nut is still lying on the table: once the nut is lifted these queries no longer see it reliably.
+Scene geometry (all positions are in the robot base frame, metres):
+- The nut is a flat square ring with a hole of about 4.5 cm; its handle centre is about 5.4 cm from the hole centre, so a handle grasp much farther than that from the hole centre is on the wrong object.
+- The `square peg` is a tall square post about 3.2 cm wide whose top is about 13 cm above the table; locate it with get_object_pose('brown square pillar'). There is also a grey round peg on the table, which is not the target. The nut is inserted when the peg goes through its hole and the nut rests low on the peg, so the nut must be carried above the peg top, aligned over it (the hole leaves only about 6 mm of clearance on each side), then lowered and released.
+- The peg stands near the edge of the arm's reach (about 0.8 m in front of the robot base). With the nut held by its handle, the gripper sits about 5.4 cm from the hole centre, so over the peg the handle must point back toward the robot (gripper x below about 0.78 m) or the pose is out of reach; goto_pose prints a WARNING with the distance when it cannot reach the requested pose.
+- Detections print a score; a score below 0.10 means the detection may be the wrong object, so check positions against the geometry above.
+- The episode has a fixed budget of about 900 simulation steps shared by all your code; one goto_pose typically uses 50-150 steps and gripper open/close about 30 each, so plan for a few deliberate motions rather than many retries. The feedback after each run reports the steps used.
 You may write python code comments for reasoning but ONLY write the executable Python code and do not write it in code fences.
 The functions (APIs) below are already imported to the environment.
 If you want to use numpy, or scipy for spatial transformations, you need to import it explicitly.

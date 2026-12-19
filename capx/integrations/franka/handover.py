@@ -9,6 +9,7 @@ from scipy.spatial.transform import Rotation as SciRotation
 from capx.integrations.vision.sam3 import init_sam3
 from capx.integrations.vision.graspnet import init_contact_graspnet
 from capx.integrations.motion.pyroki import init_pyroki
+from capx.envs.simulators.variant_action_noise import perturb_target_position
 
 from capx.envs.base import (
     BaseEnv,
@@ -34,8 +35,12 @@ from capx.utils.depth_utils import depth_color_to_pointcloud, depth_to_pointclou
 class FrankaHandoverApi(ApiBase):
     """Robot control API for two-arm hammer handover task.
 
+    All positions and quaternions are in robot0's base frame (not the world frame).
+
     Functions:
       - get_object_pose(object_name: str, return_bbox_extent: bool = False) -> (position: np.ndarray, quaternion_wxyz: np.ndarray, bbox_extent: np.ndarray | None)
+      - get_arm0_gripper_pose() -> (position: np.ndarray, quaternion_wxyz: np.ndarray)
+      - get_arm1_gripper_pose() -> (position: np.ndarray, quaternion_wxyz: np.ndarray)
       - goto_pose_arm0(position: np.ndarray, quaternion_wxyz: np.ndarray, z_approach: float = 0.0) -> None
       - goto_pose_arm1(position: np.ndarray, quaternion_wxyz: np.ndarray, z_approach: float = 0.0) -> None
       - open_gripper_arm0() -> None
@@ -45,6 +50,16 @@ class FrankaHandoverApi(ApiBase):
     """
 
     _TCP_OFFSET = np.array([0.0, 0.0, -0.107], dtype=np.float64)
+    # SAM3 masks scoring below this are reported as unreliable (the mask is still used: a
+    # hammer held in the air is often segmented correctly at scores of 0.01-0.1, while an
+    # occluded one yields an arm/gripper mask at ~0.001).
+    _SAM3_MIN_SCORE = 0.1
+    # Perception filters: mask pixels whose depth is more than this far from the mask's median
+    # depth are dropped (mask edges of a held object bleed onto the floor ~1.7 m behind it),
+    # and the box spans the [q, 1-q] quantiles of the remaining points instead of min/max.
+    _DEPTH_BAND_M = 0.15
+    _BOX_QUANTILE = 0.03
+    _MAX_PLAUSIBLE_EXTENT_M = 0.35
 
     def __init__(self, env: BaseEnv) -> None:
         super().__init__(env)
@@ -65,8 +80,8 @@ class FrankaHandoverApi(ApiBase):
         return {
             "get_object_pose": self.get_object_pose,
             # "sample_grasp_pose": self.sample_grasp_pose,
-            # "get_arm0_gripper_pose": self.get_arm0_gripper_pose,
-            # "get_arm1_gripper_pose": self.get_arm1_gripper_pose,
+            "get_arm0_gripper_pose": self.get_arm0_gripper_pose,
+            "get_arm1_gripper_pose": self.get_arm1_gripper_pose,
             "goto_pose_arm0": self.goto_pose_arm0,
             "goto_pose_arm1": self.goto_pose_arm1,
             "open_gripper_arm0": self.open_gripper_arm0,
@@ -95,19 +110,45 @@ class FrankaHandoverApi(ApiBase):
     ) -> tuple[int, np.ndarray]:
         return select_instance_from_box(segmentation, box)
 
+    def _segment_sam3(self, rgb: np.ndarray, object_name: str) -> tuple[np.ndarray, float]:
+        """Highest-scoring SAM3 mask for ``object_name`` and its score; warns on low confidence."""
+        sam3_results = self.sam3_seg_fn(rgb, text_prompt=object_name)
+        if len(sam3_results) == 0:
+            raise RuntimeError("SAM3 returned no results for object: " + object_name)
+        best_result = max(sam3_results, key=lambda x: float(x.get("score", 0.0)))
+        score = float(best_result.get("score", 0.0))
+        mask = np.asarray(best_result["mask"], dtype=bool)
+        height, width = rgb.shape[:2]
+        if mask.shape != (height, width):
+            mask = mask.reshape(height, width)
+        print(f"SAM3 '{object_name}': best mask score {score:.3f} ({int(mask.sum())} px)")
+        if score < self._SAM3_MIN_SCORE:
+            print(
+                f"WARNING: low SAM3 confidence ({score:.3f} < {self._SAM3_MIN_SCORE}) for "
+                f"'{object_name}': the object may be occluded (e.g. under a gripper) or the mask "
+                "may be a different object. Treat the result with caution."
+            )
+        return mask, score
+
     def get_object_pose(self, object_name: str, return_bbox_extent: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        """Get the pose of an object in the environment from a natural language description.
-        Coordinates and quaternions are in robot0's base frame.
-        The quaternion from get_object_pose may be unreliable, so disregard it.
+        """Get the position of an object from a natural language description (camera + segmentation).
+        Coordinates are in robot0's base frame (not the world frame).
+        The box is axis-aligned in robot0's base frame and fitted to the object's visible surface
+        (robust to stray mask pixels), so the reported z is the middle of what the camera sees from
+        above: typically 1-2 cm above the true centre for a thin object such as a hammer handle.
+        A 'hammer' box spans the whole hammer (its centre is offset from the handle toward the head);
+        query 'hammer handle' for the handle alone. The extent tells which axis the object lies along.
+        Prints the segmentation score; a WARNING below 0.1 means the object may be occluded
+        (e.g. under a gripper) or misidentified.
 
         Args:
             object_name: The name of the object to get the pose of.
-            return_bbox_extent: Whether to return the extent of the oriented bounding box (oriented by quaternion_wxyz). Default is False.
+            return_bbox_extent: Whether to return the extent of the axis-aligned bounding box. Default is False.
 
         Returns:
-            position: (3,) XYZ in meters.
-            quaternion_wxyz: (4,) WXYZ unit quaternion.
-            bbox_extent: (3,) XYZ in meters (full side length, not half-length extent). If return_bbox_extent is False, returns None.
+            position: (3,) XYZ box centre in meters, robot0 base frame.
+            quaternion_wxyz: (4,) always identity [1, 0, 0, 0] (orientation is not estimated).
+            bbox_extent: (3,) XYZ full side lengths in meters along robot0's axes. If return_bbox_extent is False, returns None.
         """
         start_time = time.time()
         obs = self._env.get_observation()
@@ -116,110 +157,104 @@ class FrankaHandoverApi(ApiBase):
         assert len(rgb_imgs.keys()) > 0, "No RGB images in obs"
         camera_name = 'agentview'
         rgb = rgb_imgs[camera_name]
+        mask, _ = self._segment_sam3(rgb, object_name)
 
-        # Use SAM3 text-based segmentation
-        sam3_results = self.sam3_seg_fn(rgb, text_prompt=object_name)
-        
-        if len(sam3_results) == 0:
-            raise RuntimeError("SAM3 returned no results for object: " + object_name)
-        
-        # Get the best result (highest score)
-        best_result = max(sam3_results, key=lambda x: x.get("score", 0.0))
-        mask = best_result["mask"]
-        
-        if not isinstance(mask, np.ndarray):
-            mask = np.asarray(mask, dtype=bool)
-        
-        depth = obs[camera_name]["images"]["depth"]
-        
+        depth = np.asarray(obs[camera_name]["images"]["depth"], dtype=np.float64)[:, :, 0]
+
         # Debug saves
-        depth_img = depth_to_rgb(depth[:, :, 0])
-        Image.fromarray(depth_img).save("depth_image.jpg")
-        
-        # Create segmentation map from SAM3 mask
-        height, width = rgb.shape[:2]
-        if mask.shape != (height, width):
-            mask = mask.reshape(height, width)
-        
-        segmentation = mask.astype(np.int32)[:, :, None] if mask.ndim == 2 else mask.astype(np.int32)
-        queried_instance_idx = 1
-        
-        self._save_segmentation_debug(segmentation, pathlib.Path("segmentation_image.jpg"))
+        Image.fromarray(depth_to_rgb(depth)).save("depth_image.jpg")
+        self._save_segmentation_debug(mask.astype(np.int32)[:, :, None], pathlib.Path("segmentation_image.jpg"))
 
-        binary_map_nan_is_zero = (~np.isnan(depth[:, :, 0])).astype(int)
+        # Deproject mask pixels with valid depth, dropping pixels whose depth jumps away from the
+        # object (mask edges bleeding onto the floor / background behind a held object).
+        rows, cols = np.nonzero(mask)
+        z = depth[rows, cols]
+        valid = np.isfinite(z) & (z > 0.05) & (z < 5.0)
+        rows, cols, z = rows[valid], cols[valid], z[valid]
+        if len(z) == 0:
+            raise RuntimeError(f"No valid depth for '{object_name}' mask")
+        near = np.abs(z - np.median(z)) < self._DEPTH_BAND_M
+        rows, cols, z = rows[near], cols[near], z[near]
+        if len(z) < 20:
+            raise RuntimeError(f"Too few depth points ({len(z)}) for '{object_name}'; it may be occluded")
+        intrinsics = np.asarray(obs[camera_name]["intrinsics"], dtype=np.float64)
+        points_cam = np.column_stack([
+            (cols - intrinsics[0, 2]) * z / intrinsics[0, 0],
+            (rows - intrinsics[1, 2]) * z / intrinsics[1, 1],
+            z,
+        ])
+        # camera frame -> robot0 base frame
+        cam_pose = np.asarray(obs[camera_name]["pose_mat"], dtype=np.float64)
+        points = points_cam @ cam_pose[:3, :3].T + cam_pose[:3, 3]
 
-        idxs = np.where(
-            segmentation.flatten()[binary_map_nan_is_zero.flatten().astype(bool)]
-            == queried_instance_idx
-        )
+        low = np.quantile(points, self._BOX_QUANTILE, axis=0)
+        high = np.quantile(points, 1.0 - self._BOX_QUANTILE, axis=0)
+        center = 0.5 * (low + high)
+        extent = high - low
+        if float(extent.max()) > self._MAX_PLAUSIBLE_EXTENT_M:
+            print(
+                f"WARNING: '{object_name}' box extent {np.round(extent, 3).tolist()} m is implausibly "
+                "large: the mask likely includes other objects (e.g. a robot arm)."
+            )
 
-        points = depth_to_pointcloud(depth[:, :, 0], obs[camera_name]["intrinsics"])[idxs]
+        self._env.cube_center = center
+        self._env.cube_rot = np.eye(3)
 
-        o3d_points = o3d.geometry.PointCloud()
-        o3d_points.points = o3d.utility.Vector3dVector(points)
+        print(f"get_object_pose in {time.time() - start_time:.2f} seconds")
+        quat_wxyz = np.array([1.0, 0.0, 0.0, 0.0])
+        return center, quat_wxyz, (extent if return_bbox_extent else None)
 
-        obb = o3d_points.get_oriented_bounding_box()
-
-        self._env.cube_center = obb.center
-        self._env.cube_rot = obb.R
-
-        cam_extr_tf = vtf.SE3.from_rotation_and_translation(
-            rotation=vtf.SO3(wxyz=obs[camera_name]["pose"][3:]),
-            translation=obs[camera_name]["pose"][:3],
-        )
-        obb_tf = vtf.SE3.from_rotation_and_translation(
-            rotation=vtf.SO3.from_matrix(obb.R), translation=obb.center
-        )
-        # transform from camera frame to robot0 base frame
-        obb_tf_robot0 = cam_extr_tf @ obb_tf
-
-        print(f"get_object_pose in {time.time() - start_time} seconds")
-        
-        if return_bbox_extent:
-            return obb_tf_robot0.wxyz_xyz[-3:], obb_tf_robot0.wxyz_xyz[:4], obb.extent
-        else:
-            return obb_tf_robot0.wxyz_xyz[-3:], obb_tf_robot0.wxyz_xyz[:4], None
+    def _tcp_pose_from_obs(self, key: str) -> tuple[np.ndarray, np.ndarray]:
+        """The env's ``robotN_cartesian_pos`` sits 0.107 m back along the tool axis from the
+        finger-contact centre that goto_pose_arm* targets; undo that offset so reading a pose and
+        sending it back to goto_pose is a no-op."""
+        obs = self._env.get_observation()
+        if key not in obs:
+            raise ValueError(f"Environment does not provide {key}. Make sure you're using a hammer handover environment.")
+        pos = np.asarray(obs[key][:3], dtype=np.float64)
+        quat_wxyz = np.asarray(obs[key][3:7], dtype=np.float64)
+        rot = SciRotation.from_quat([quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]])
+        return pos - rot.apply(self._TCP_OFFSET), quat_wxyz
 
     def get_arm0_gripper_pose(self) -> tuple[np.ndarray, np.ndarray]:
-         """Get the pose of the gripper for arm 0. Position is offset from the finger contact center.
+        """Get the current pose of Arm 0's gripper, in robot0's base frame.
+        This is the same point goto_pose_arm0 moves to (between the fingertips), so
+        goto_pose_arm0(*get_arm0_gripper_pose()) does not move the arm.
 
         Returns:
             position: (3,) XYZ in meters.
             quaternion_wxyz: (4,) WXYZ unit quaternion.
         """
-         obs = self._env.get_observation()
-         if "robot0_cartesian_pos" not in obs:
-             raise ValueError("Environment does not provide robot0_cartesian_pos. Make sure you're using a hammer handover environment.")
-         return obs["robot0_cartesian_pos"][:3], obs["robot0_cartesian_pos"][3:7]
-    
+        return self._tcp_pose_from_obs("robot0_cartesian_pos")
+
     def get_arm1_gripper_pose(self) -> tuple[np.ndarray, np.ndarray]:
-         """Get the pose of the gripper for arm 1. Position is offset from the finger contact center. Uses robot0's base frame. 
+        """Get the current pose of Arm 1's gripper, in robot0's base frame.
+        This is the same point goto_pose_arm1 moves to (between the fingertips), so
+        goto_pose_arm1(*get_arm1_gripper_pose()) does not move the arm.
 
         Returns:
             position: (3,) XYZ in meters.
             quaternion_wxyz: (4,) WXYZ unit quaternion.
         """
-         obs = self._env.get_observation()
-         if "robot1_cartesian_pos" not in obs:
-             raise ValueError("Environment does not provide robot1_cartesian_pos. Make sure you're using a hammer handover environment.")         
-         return obs["robot1_cartesian_pos"][:3], obs["robot1_cartesian_pos"][3:7]
+        return self._tcp_pose_from_obs("robot1_cartesian_pos")
 
     def goto_pose_arm0(
         self, position: np.ndarray, quaternion_wxyz: np.ndarray, z_approach: float = 0.0
     ) -> None:
         """Go to pose using Inverse Kinematics for Arm 0 (robot0).
-        Position and quaternion are in robot0's base frame.
+        Position and quaternion are in robot0's base frame. The position is the point between the fingertips.
+        Each call takes up to 100 simulation steps (up to 200 with z_approach).
         There is no need to call a second goto_pose_arm0 with the same position and quaternion_wxyz after calling it with z_approach.
         Args:
             position: (3,) XYZ in meters, in robot0's base frame.
             quaternion_wxyz: (4,) WXYZ unit quaternion.
-            z_approach: (float) Z-axis distance offset for goto_pose insertion approach motion. Will first arrive at position + z_approach meters in Z-axis before moving to the requested pose. Useful for more precise grasp approaches. Default is 0.0.
+            z_approach: (float) Approach distance in meters. If non-zero, the gripper first moves to a pre-pose z_approach meters back along its own approach (tool Z) axis, then moves straight to the requested pose. With the gripper facing down this pre-pose is z_approach meters directly above the target; for other gripper orientations it is NOT along world Z. Default is 0.0.
         Returns:
             None
         """
         self.cfg_0 = None # TODO remove after debug
 
-        pos = np.asarray(position, dtype=np.float64).reshape(3)
+        pos = perturb_target_position(self._env, np.asarray(position, dtype=np.float64).reshape(3))
         quat_wxyz = np.asarray(quaternion_wxyz, dtype=np.float64).reshape(4)
         quat_xyzw = np.array(
             [quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]], dtype=np.float64
@@ -265,13 +300,14 @@ class FrankaHandoverApi(ApiBase):
         self, position: np.ndarray, quaternion_wxyz: np.ndarray, z_approach: float = 0.0
     ) -> None:
         """Go to pose using Inverse Kinematics for Arm 1 (robot1).
-        Position and quaternion are in robot0's base frame.
+        Position and quaternion are in robot0's base frame. The position is the point between the fingertips.
+        Each call takes up to 100 simulation steps (up to 200 with z_approach).
         The function automatically transforms coordinates from robot0's base frame to robot1's base frame.
         There is no need to call a second goto_pose_arm1 with the same position and quaternion_wxyz after calling it with z_approach.
         Args:
             position: (3,) XYZ in meters, in robot0's base frame (will be transformed to robot1's base frame).
             quaternion_wxyz: (4,) WXYZ unit quaternion.
-            z_approach: (float) Z-axis distance offset for goto_pose insertion approach motion. Will first arrive at position + z_approach meters in Z-axis before moving to the requested pose. Useful for more precise grasp approaches. Default is 0.0.
+            z_approach: (float) Approach distance in meters. If non-zero, the gripper first moves to a pre-pose z_approach meters back along its own approach (tool Z) axis, then moves straight to the requested pose. With the gripper facing down this pre-pose is z_approach meters directly above the target; for other gripper orientations it is NOT along world Z. Default is 0.0.
         Returns:
             None
         """
@@ -284,8 +320,8 @@ class FrankaHandoverApi(ApiBase):
         # Transform position and quaternion from robot0's base frame to robot1's base frame
         # Step 1: Transform from robot0 base frame to world frame
         pose_arm0_base = self._vtf.SE3.from_rotation_and_translation(
-            rotation=self._vtf.SO3(wxyz=quaternion_wxyz),
-            translation=position,
+            rotation=self._vtf.SO3(wxyz=np.asarray(quaternion_wxyz, dtype=np.float64).reshape(4)),
+            translation=perturb_target_position(self._env, np.asarray(position, dtype=np.float64).reshape(3)),
         )
         base0_transform = self._vtf.SE3(wxyz_xyz=self._env.base_link_wxyz_xyz_0)
         pose_world = base0_transform @ pose_arm0_base
@@ -360,19 +396,8 @@ class FrankaHandoverApi(ApiBase):
         camera_name = 'agentview'
         rgb = rgb_imgs[camera_name]
 
-        # Use SAM3 text-based segmentation
-        sam3_results = self.sam3_seg_fn(rgb, text_prompt=object_name)
+        mask, _ = self._segment_sam3(rgb, object_name)
         print(f"sam3 seg in {time.time() - start_time} seconds")
-
-        if len(sam3_results) == 0:
-            raise RuntimeError("SAM3 returned no results for object: " + object_name)
-        
-        # Get the best result (highest score)
-        best_result = max(sam3_results, key=lambda x: x.get("score", 0.0))
-        mask = best_result["mask"]
-        
-        if not isinstance(mask, np.ndarray):
-            mask = np.asarray(mask, dtype=bool)
 
         depth = obs[camera_name]["images"]["depth"]
 
@@ -381,11 +406,6 @@ class FrankaHandoverApi(ApiBase):
         depth_img_out = Image.fromarray(depth_img)
         depth_img_out.save("depth_image.jpg")
 
-        # Create segmentation map from SAM3 mask
-        height, width = rgb.shape[:2]
-        if mask.shape != (height, width):
-            mask = mask.reshape(height, width)
-        
         segmentation = mask.astype(np.int32)[:, :, None] if mask.ndim == 2 else mask.astype(np.int32)
         queried_instance_idx = 1
         

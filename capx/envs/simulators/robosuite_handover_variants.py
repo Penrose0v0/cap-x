@@ -35,7 +35,7 @@ from robosuite.utils.placement_samplers import SequentialCompositeSampler, Unifo
 from robot_descriptions.loaders.yourdfpy import load_robot_description
 from viser.extras import ViserUrdf
 
-from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv
+from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv, reseed_robosuite
 from capx.envs.simulators.variant_camera import (
     CAMERA_ORBIT_PRESETS,
     apply_camera_orbit,
@@ -680,6 +680,7 @@ class RobosuiteHandoverVariantsEnv(RobosuiteBaseEnv):
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if seed is not None:
             self._rng = np.random.default_rng(seed)
+            reseed_robosuite(self.robosuite_env, seed)
 
         self.robosuite_env.reset()
 

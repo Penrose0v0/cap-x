@@ -24,17 +24,19 @@ robosuite_two_arm_lift_variants.py's own note), so there's nothing to fix.
 
 Fix-list design notes (why plain ordered find/replace, not a general templating engine):
 
-- cube_stack / cube_restack: color_tint applies the SAME tint to both cubes, so a corrected
-  description can't lean on color to tell them apart -- these switch to a SIZE-based
-  description ("smaller"/"larger") instead, which stays true regardless of color_tint OR
+- cube_stack: color_tint applies the SAME tint to both cubes, so a corrected description
+  can't lean on color to tell them apart -- it switches to a SIZE-based description
+  ("smaller"/"larger") instead, which stays true regardless of color_tint OR
   target_object_swap (cubeA's default half-size 0.02 stays smaller than cubeB's 0.025 even as
-  the swapped cylinder, radius 0.021). Because that switch is unconditionally safe, every
-  color/shape-conflicting preset for these two tasks uses the same base color-fix, with
-  target_object_swap layering an extra shape-word fix on top.
+  the swapped cylinder, radius 0.021). Every color/shape-conflicting preset uses the same base
+  color-fix, with target_object_swap layering an extra shape-word fix on top.
+- cube_restack: its two cubes are the SAME size (both half-size 0.02), so size words would be
+  false (an earlier version used them; SAM3 then returned the same cube for both). It uses the
+  cubes' starting positions instead ("bottom cube"/"top cube"), as cube_unstack does.
 - cube_lifting: single object, no disambiguation need -- color fix just drops the (now wrong)
   color adjective; shape fix swaps the now-wrong "cube" for a generic "object".
 - nut_assembly: color_tint only affects the active nut, so "brown" (the peg's own
-  "brown square block" wording is untouched) is what needs dropping under color_tint;
+  "square peg" wording is untouched) is what needs dropping under color_tint;
   target_object_swap needs both "brown" and "square" fixed -- the round nut isn't brown by
   default either (round-nut.xml uses a steel/grey texture vs. square-nut.xml's brass texture),
   not just a target_object_swap + color_shift combination issue. This text appears 5 times in
@@ -42,10 +44,10 @@ Fix-list design notes (why plain ordered find/replace, not a general templating 
   pass to get_object_pose/sample_grasp_pose (e.g. "extruded handle of the brown square nut"),
   so a stale word here isn't just a readability nit -- it's the actual text sent to SAM3/
   OWL-ViT's open-vocabulary grounding.
-- spill_wipe: single color word ("brown"), single object, same drop-the-adjective fix as
-  cube_lifting. dirt_pattern_swap's two_clusters split (singular "the spill" vs. now two
-  disconnected regions) is deliberately NOT fixed here -- flagged as a softer, lower-priority
-  issue in the original prompt-conflict audit, not worth the extra fix-list complexity yet.
+- spill_wipe: the prompt is colour-neutral (the target is 'dirt'; "brown spill" went stale
+  under tints, and dropping "brown" left bare "spill", for which SAM3 segments the floor), so
+  its colour presets apply an empty fix list: resolve_prompt still returns the full prompt,
+  which overwrites any stale prompt baked into a yaml.
 - two_arm_handover: no color word at all in the prompt, so no color-related fix. The swap
   target's own docstring (robosuite_handover_variants.py) says the kwargs are chosen to "look
   like a visually-distinct tool (e.g. a mallet)" -- "mallet" is used here as the corrected noun
@@ -102,11 +104,25 @@ _STACK_COLOR_FIX: list[tuple[str, str]] = [
 ]
 _STACK_SHAPE_FIX: list[tuple[str, str]] = [("smaller cube", "smaller object")]
 
+# cube_restack's two cubes are the SAME size (half-size 0.02 each, unlike cube_stack), so a
+# tint falls back to the cubes' starting positions, as cube_unstack does. The Goal line is
+# rewritten first so "top"/"bottom" are defined as starting positions, not current ones.
 _RESTACK_COLOR_FIX: list[tuple[str, str]] = [
-    ("red cube", "smaller cube"),
-    ("green cube", "larger cube"),
+    (
+        "Goal: Gently place the red cube on top of the green cube",
+        "Goal: The two cubes start stacked; below, `bottom cube` and `top cube` name the cube that "
+        "starts underneath and the cube that starts on top. Gently place the red cube on top of the "
+        "green cube",
+    ),
+    ("red cube", "bottom cube"),
+    ("green cube", "top cube"),
 ]
-_RESTACK_SHAPE_FIX: list[tuple[str, str]] = [("smaller cube", "smaller object")]
+_RESTACK_SHAPE_FIX: list[tuple[str, str]] = [
+    ("`bottom cube` and `top cube` name the cube", "`bottom object` and `top cube` name the object"),
+    ("bottom cube", "bottom object"),
+    ("Both cubes are the same size, 4 cm on each side.",
+     "The top cube is 4 cm on each side; the bottom object is a cylinder of about the same size."),
+]
 
 # cube_unstack: both cubes are the same size, so a tint falls back to position words
 # (top/bottom) instead of restack's smaller/larger. The 3-cube tower rewrites the Goal line
@@ -176,11 +192,24 @@ _NUT_COLOR_FIX: list[tuple[str, str]] = [("brown square nut", "square nut")]
 _NUT_SHAPE_FIX: list[tuple[str, str]] = [
     ("brown square nut", "round nut"),
     ("square nut", "round nut"),
+    # nut_assembly's round nut goes on the round peg (robosuite_nut_assembly_variants.py
+    # picks the peg by nut type), so its target name changes with it.
+    ("`square peg`", "`round peg`"),
+    ("'square peg'", "'round peg'"),
+    ("tall square post", "tall round post"),
+    ("flat square ring", "flat round ring"),
+    ("'brown square pillar'", "'grey round pillar'"),
+    ("There is also a grey round peg on the table, which is not the target.",
+     "There is also a brown square peg on the table, which is not the target."),
 ]
 
 # nut_disassembly: same nut words as nut_assembly, plus its peg is named "square peg", which
 # the round-nut swap also has to fix; both_nuts rewrites the Goal line for both nuts.
-_NUT_DIS_SHAPE_FIX: list[tuple[str, str]] = _NUT_SHAPE_FIX + [("square peg", "round peg")]
+_NUT_DIS_SHAPE_FIX: list[tuple[str, str]] = [
+    ("brown square nut", "round nut"),
+    ("square nut", "round nut"),
+    ("square peg", "round peg"),
+]
 _NUT_DIS_GOAL = _NUT_DISASSEMBLY_PROMPT.strip().splitlines()[1]
 _NUT_DIS_BOTH_FIX: list[tuple[str, str]] = [
     (
@@ -194,14 +223,25 @@ _NUT_DIS_BOTH_FIX: list[tuple[str, str]] = [
     )
 ]
 
-_WIPE_COLOR_FIX: list[tuple[str, str]] = [("brown ", "")]
+# spill_wipe: nothing to replace (the prompt names the target 'dirt', no colour); the empty list
+# still makes resolve_prompt return the full prompt for the colour presets.
+_WIPE_COLOR_FIX: list[tuple[str, str]] = []
 # spill_spread: a tint recolours the deposited stain (the yellow region keeps its colour), so
-# "brown" is dropped as in spill_wipe; two_clusters presets mark two separate regions.
+# "brown" is dropped ("the stain" is only described, never sent to SAM3: the perceived target
+# is the 'yellow marked region'); two_clusters presets mark two separate regions.
+_SPREAD_COLOR_FIX: list[tuple[str, str]] = [("brown ", "")]
 _SPREAD_TWO_REGIONS_FIX: list[tuple[str, str]] = [
     ("over the whole 'yellow marked region' on the table", "over both 'yellow marked regions' on the table (there are two separate regions)"),
     ("pressed onto the yellow marked region; cover all of the region.", "pressed onto a yellow marked region; cover all of both regions."),
     ("Stay inside the yellow marked region: do not press the sponge onto the table outside it,", "Stay inside the yellow marked regions: do not press the sponge onto the table outside them,"),
-    ("Use the region extents", "Use each region's extents"),
+    # get_object_pose merges separate patches into one box (which spans the gap between the
+    # regions) unless asked for them one by one.
+    (
+        "Use the region extents",
+        "Get the regions one by one with get_object_pose(\"yellow marked region\", return_bbox_extent=True, "
+        "separate_patches=True), which returns a list of (position, quaternion_wxyz, extent), one per region "
+        "(the default merged result spans the gap between them). Use each region's extents",
+    ),
 ]
 
 _HANDOVER_SHAPE_FIX: list[tuple[str, str]] = [("hammer", "mallet")]
@@ -218,7 +258,7 @@ _PUTDOWN_POT_SWAP_FIX: list[tuple[str, str]] = [
 # nut on its peg, spill tasks whose only table object is the stain) have no entry.
 _STACK_GOAL = "Goal: Pick up the red cube and gently stack it on top of the green cube, then release it."
 _RESTACK_GOAL = "Goal: Gently place the red cube on top of the green cube and then open the gripper. Nothing should be dropped from a height."
-_NUT_GOAL = "Goal: grasp and insert the `brown square nut` onto the `brown square block`."
+_NUT_GOAL = "Goal: grasp and insert the `brown square nut` onto the `square peg`."
 _HANDOVER_GOAL = "Goal: Arm 0 should pick up the hammer, lift it, and hand it over to Arm 1."
 _TWO_ARM_LIFT_GOAL = "Goal: The two arms should coordinate to lift a pot."
 
@@ -304,9 +344,9 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "compound_hard": _WIPE_COLOR_FIX,
     },
     "spill_spread": {
-        "color_shift_mild": _WIPE_COLOR_FIX,
-        "color_shift_strong": _WIPE_COLOR_FIX,
-        "compound_hard": _WIPE_COLOR_FIX,
+        "color_shift_mild": _SPREAD_COLOR_FIX,
+        "color_shift_strong": _SPREAD_COLOR_FIX,
+        "compound_hard": _SPREAD_COLOR_FIX,
         "target_object_swap": _SPREAD_TWO_REGIONS_FIX,
         "harder_spill": _SPREAD_TWO_REGIONS_FIX,
     },
@@ -314,6 +354,10 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "moving_target_slow": _moving_fix(_HANDOVER_GOAL, "The hammer", 3),
         "moving_target_fast": _moving_fix(_HANDOVER_GOAL, "The hammer", 6),
         "target_object_swap": _HANDOVER_SHAPE_FIX,
+        "harder_handover": [
+            ("at least 0.10 m above the table", "at least 0.16 m above the table"),
+            ("keep the hammer above z = 0.03", "keep the hammer above z = 0.09"),
+        ],
     },
     "two_arm_handback": {
         "target_object_swap": _HANDOVER_SHAPE_FIX,

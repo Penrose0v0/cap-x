@@ -6,7 +6,7 @@ Goal: The two arms are already holding a pot up in the air: Arm 0 grips handle 0
 
 Guidance:
 - The grippers are closed on the handles at the start; the pot hangs between them, its bottom roughly 0.12-0.18 m above the table.
-- `get_arm0_gripper_pose()` / `get_arm1_gripper_pose()` return the current hand poses. The returned position is the hand frame, 0.107 m above (behind) the fingertip point that `goto_pose_arm0/arm1/both` positions, so pass position - 0.107 m along the gripper's approach axis (straight down here) to stay where you are.
+- `get_arm0_gripper_pose()` / `get_arm1_gripper_pose()` return the current gripper poses: the fingertip point that `goto_pose_arm0/arm1/both` positions, so sending a pose read from them straight back to `goto_pose_*` does not move the arm.
 - The handle bars sit 0.13 m above the pot's bottom; the table top is at z = -0.12 m in robot0's base frame.
 - `open_gripper_arm0()` / `open_gripper_arm1()` only set the gripper target; the fingers move during the next `goto_pose_*` call.
 - Move both arms with `goto_pose_both` in small steps (a few cm) so the pot stays level.
@@ -19,15 +19,12 @@ The functions (APIs) above are already imported to the environment. If you want 
 ORACLE_CODE = """
 import numpy as np
 
-TCP_FROM_HAND = 0.107
 TABLE_Z = -0.12
 BAR_ABOVE_BOTTOM = 0.13
 
 p0, q0 = get_arm0_gripper_pose()
 p1, q1 = get_arm1_gripper_pose()
 p0 = np.array(p0, dtype=float); p1 = np.array(p1, dtype=float)
-p0[2] -= TCP_FROM_HAND
-p1[2] -= TCP_FROM_HAND
 
 # Fingertips sit at about bar height; lower until the pot bottom reaches the table.
 drop = (p0[2] + p1[2]) / 2 - (TABLE_Z + BAR_ABOVE_BOTTOM) + 0.003

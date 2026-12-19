@@ -26,7 +26,7 @@ from robosuite.utils.placement_samplers import SequentialCompositeSampler
 from robot_descriptions.loaders.yourdfpy import load_robot_description
 from viser.extras import ViserUrdf
 
-from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv
+from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv, reseed_robosuite
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
 from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin, build_carrier
@@ -439,6 +439,7 @@ class FrankaRobosuiteNutAssemblyVariantsLowLevel(RobosuiteBaseEnv):
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if seed is not None:
             self._rng = np.random.default_rng(seed)
+            reseed_robosuite(self.robosuite_env, seed)
 
         first_obs = self.robosuite_env.reset()
         self.home_joint_position = np.array(first_obs["robot0_joint_pos"], dtype=np.float64)

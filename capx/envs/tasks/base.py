@@ -252,6 +252,11 @@ class CodeExecutionEnvBase(Env):
             tuple[ObsType, dict[str, Any]]: A tuple containing the observation and info.
         """
         self._step_count = 0
+        # APIs warm-start IK from their last solution (`cfg`); a new episode starts from the
+        # home pose, so drop it rather than seed the first solve with the previous trial's.
+        for api in self._apis.values():
+            if hasattr(api, "cfg"):
+                api.cfg = None
         obs, info = self.low_level_env.reset(seed=seed, options=options)
         obs.update(self._get_observation())
         # Reinitialize globals for a fresh episode and prime INPUTS with the reset observation
@@ -279,9 +284,16 @@ class CodeExecutionEnvBase(Env):
             task_completed = None
         terminated = reward == 1.0
 
-        truncated = getattr(self.low_level_env, "_sim_step_count", 0) >= getattr(
-            self.low_level_env, "max_steps", 999999
-        )  # type: ignore[arg-type]
+        # The robosuite horizon is the real step budget. _sim_step_count is not a step count
+        # everywhere (the nut wrappers bump it twice per step for frame subsampling), so it
+        # is only the fallback for envs without a robosuite horizon.
+        rs_env = getattr(self.low_level_env, "robosuite_env", None)
+        if getattr(rs_env, "horizon", None) and getattr(rs_env, "timestep", None) is not None:
+            truncated = rs_env.timestep >= rs_env.horizon
+        else:
+            truncated = getattr(self.low_level_env, "_sim_step_count", 0) >= getattr(
+                self.low_level_env, "max_steps", 999999
+            )  # type: ignore[arg-type]
 
         if not exec_result["ok"] and exec_result["stderr"] == "":
             print("Uhh we shouldn't be here, sandbox return code 1 but stderr appears empty")

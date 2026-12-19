@@ -103,8 +103,9 @@ Shared-code issues found while wiring the tasks (none fixed in shared files):
   from arm 0's joints; the two-arm solvers reseed per arm before each call).
 - Base `move_to_joints_blocking` does not update `gripper_link_wxyz_xyz`.
 - The nut wrapper double-counted `_sim_step_count` (fixed in that wrapper's override).
-- Harness `reset(seed=k)` does not reseed robosuite's rng (only construction does), so
-  harness "seeds" are the k-th draw of one stream.
+- Harness `reset(seed=k)` now reseeds robosuite's rng (`reseed_robosuite` in
+  robosuite_base.py), so a seed gives the same scene regardless of run order. Results from
+  before 2026-12-14 used the old behaviour, where seed k was the k-th draw of one stream.
 - `distractor_object` + moving can be unsatisfiable on the handover table; the carrier keeps
   the least-bad direction and reports `clearance_m < 0`.
 

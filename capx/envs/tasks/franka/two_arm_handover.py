@@ -2,7 +2,9 @@ from capx.envs.tasks.base import CodeExecutionEnvBase
 
 PROMPT = """
 You are controlling a two-arm Franka Emika robot system with API described below.
-Goal: Arm 0 should pick up the hammer, lift it, and hand it over to Arm 1. Arm 1 should then grasp the hammer handle (not hammer head). The z-value of hammer must be between 0.15 and 0.20 during the handover to count as a success.
+Goal: Arm 0 should pick up the hammer, lift it, and hand it over to Arm 1. Arm 1 should then grasp the hammer handle (not hammer head).
+Success is checked after your code finishes: Arm 1 is grasping the hammer handle, Arm 0 has released the hammer (gripper open, not touching it), and the hammer is held at least 0.10 m above the table (the table top is at z = -0.12 in robot0's frame, so keep the hammer above z = 0.03; there is no upper limit).
+Step budget: the whole episode (all code you run) has 5000 simulation steps. Each goto_pose_arm* takes up to 100 steps (up to 200 with z_approach), open_gripper_arm* 40 and close_gripper_arm* 60. Once it is spent, motions stop and gripper calls raise an error.
 
 Coordinate system:
 - All pose functions accept positions in robot0's base frame (same coordinate system as returned/used by get_object_pose/goto_pose_arm*).
@@ -16,6 +18,7 @@ Environment details:
 - Arm 0 (left) and Arm 1 (right) are positioned on opposite sides of the table.
 - The hammer handle length is randomized between 0.15m and 0.25m.
 - The hammer initially lies flat on the table, aligned along the Y-axis, with the handle toward +Y and the hammer head toward -Y
+- The camera looks down from above: an object directly under a gripper can be hidden from it. get_object_pose prints a WARNING when its segmentation is unreliable.
 
 Critical information:
 - Handover must occur near the midpoint of the initial gripper positions. Reason about the best handover hammer orientation that allows collision-free transfer to Arm 1.
@@ -29,8 +32,8 @@ Reference quaternions:
 - Arm1 gripper facing down opening along Y-axis: [0, 0, 1, 0].
 
 Arm gripper approximate initial starting positions (robot0 frame). These values are rough and may vary by a few centimeters each trial:
-- Arm0: x = 0.44. y = 0.0
-- Arm1: x = 1.18. y = 0.0
+- Arm0: x = 0.44. y = 0.0, z = 0.09
+- Arm1: x = 1.18. y = 0.0, z = 0.09
 
 You may write python code comments for reasoning but ONLY write the executable Python code and do not write it in code fences.
 The functions (APIs) below are already imported to the environment. If you want to use numpy, you need to import it explicitly.

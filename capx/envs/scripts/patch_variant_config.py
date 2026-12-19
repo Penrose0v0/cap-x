@@ -14,8 +14,12 @@ import argparse
 
 import yaml
 
-from capx.envs.simulators.variant_prompts import resolve_prompt
+from capx.envs.simulators.variant_prompts import TASK_PROMPTS, resolve_prompt
 from capx.envs.simulators.variants_common import S3_API_CLASSES, S3_API_DEFAULT
+
+
+# Prompt lines a yaml adds on top of the class prompt that a corrected prompt must keep.
+_CARRY_OVER_PREFIXES = ("After this code executes",)
 
 
 def patch(src: str, dst: str, variant: str, task: str, apis: str | None) -> None:
@@ -31,7 +35,20 @@ def patch(src: str, dst: str, variant: str, task: str, apis: str | None) -> None
         data["env"]["cfg"]["apis"] = [apis]
 
     corrected_prompt = resolve_prompt(task, variation)
+    if corrected_prompt is None:
+        # No preset needs a fix, so the class prompt is the right text. The source yaml's own
+        # inline prompt is NOT: the *_variants*.yaml files ship `variation: color_shift_mild`
+        # with that preset's colour-fixed prompt, which is wrong for any other variant (e.g.
+        # spill_wipe's bare 'spill', restack's smaller/larger).
+        corrected_prompt = TASK_PROMPTS.get(task)
     if corrected_prompt is not None:
+        # The corrected text is built from the task's class prompt, which lacks the yaml's
+        # own additions such as the multi-turn yamls' "After this code executes, ..." line:
+        # carry those lines over so a multi-turn run keeps its instructions.
+        original = data["env"]["cfg"].get("prompt") or ""
+        for line in original.splitlines():
+            if line.startswith(_CARRY_OVER_PREFIXES) and line not in corrected_prompt:
+                corrected_prompt = corrected_prompt.rstrip("\n") + "\n" + line + "\n"
         data["env"]["cfg"]["prompt"] = corrected_prompt
 
     with open(dst, "w") as f:

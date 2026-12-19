@@ -187,11 +187,68 @@ def _extract_code(content: str) -> list[str]:
     if matches:
         content = matches[-1]
 
-    content = content.strip()
+    content = _comment_out_surrounding_prose(content.strip())
     # NOTE: might gen empty code block at the end
     # content_list = content.split("breakpoint_code_block()")
 
     return [content]
+
+
+# How many leading / trailing lines `_comment_out_surrounding_prose` may turn into comments.
+_MAX_PROSE_LINES = 8
+
+
+def _compiles(code: str) -> bool:
+    try:
+        compile(code, "<generated>", "exec")
+        return True
+    except (SyntaxError, ValueError):
+        return False
+
+
+_PROSE_RE = re.compile(r"^[A-Za-z][\w'’,;:.!?-]*(\s+\S+){2,}")
+_CODE_LIKE_RE = re.compile(r"=|^\w+\s*\(|^\w+\.\w|^(import|from|def|class|for|while|if|elif|else|try|except|with|return|print)\b")
+
+
+def _is_prose_line(line: str) -> bool:
+    """A line of natural language: three or more words starting with a letter, not code-shaped
+    (no assignment, call, attribute access or statement keyword) and not valid Python alone."""
+    s = line.strip()
+    return bool(s) and bool(_PROSE_RE.match(s)) and not _CODE_LIKE_RE.search(s) and not _compiles(s)
+
+
+def _comment_out_surrounding_prose(code: str) -> str:
+    """Turn a natural-language preamble or postscript around otherwise valid code into comments.
+
+    Models asked for bare code sometimes open with a sentence ("I'll start by querying the
+    environment state.") or close with one; exec() then fails on line 1 with a SyntaxError
+    and the whole turn is lost. If the code does not compile, the smallest number of leading
+    and/or trailing lines (up to _MAX_PROSE_LINES each, every one of them prose by
+    `_is_prose_line` or blank) whose removal makes it compile is prefixed with "# ", so the text is kept but not executed. Code that compiles
+    as is, or that no such trimming fixes, is returned unchanged (a genuine syntax error stays
+    visible to the model)."""
+    if not code or _compiles(code):
+        return code
+    lines = code.split("\n")
+    n = len(lines)
+    best: tuple[int, int] | None = None
+    for head in range(0, min(_MAX_PROSE_LINES, n - 1) + 1):
+        for tail in range(0, min(_MAX_PROSE_LINES, n - 1 - head) + 1):
+            if head == 0 and tail == 0:
+                continue
+            if best is not None and head + tail >= sum(best):
+                continue
+            trimmed = lines[:head] + lines[n - tail:]
+            if not all(_is_prose_line(l) or not l.strip() for l in trimmed):
+                continue
+            if _compiles("\n".join(lines[head:n - tail])):
+                best = (head, tail)
+    if best is None:
+        return code
+    head, tail = best
+    commented = [("# " + l) if l.strip() else l for l in lines[:head]]
+    commented_tail = [("# " + l) if l.strip() else l for l in lines[n - tail:]] if tail else []
+    return "\n".join(commented + lines[head:n - tail] + commented_tail)
 
 
 def _build_multi_turn_decision_prompt_legacy(
@@ -312,8 +369,18 @@ def _build_multi_turn_decision_prompt(
     return multi_turn_decision_prompt
 
 
+_REGENERATE_LINE_RE = re.compile(r"^[\s*_#>`]*regenerate\b", re.IGNORECASE | re.MULTILINE)
+_CODE_FENCE_RE = re.compile(r"```")
+
+
 def _parse_multi_turn_decision(content: str) -> tuple[str, str | None]:
     """Parses the multi-turn decision response from the model
+
+    "regenerate" when the reply contains the word REGENERATE (upper case anywhere, or any case
+    at the start of a line, e.g. "**Regenerate**"); the new code is the text after it. A reply
+    that carries a fenced code block but no REGENERATE is also "regenerate" with the whole
+    reply as the code: the model wrote new code and forgot the keyword (earlier sweeps ended
+    such trials as FINISH without running the code). Anything else is "finish".
 
     Args:
         content: The model's response to the multi-turn decision prompt
@@ -321,10 +388,17 @@ def _parse_multi_turn_decision(content: str) -> tuple[str, str | None]:
     Returns:
         A tuple containing the decision and the new code (if any)
     """
-    if content is not None and ("REGENERATE" in content):
-        return "regenerate", content.split("REGENERATE")[1].strip()  # new code
-    else:
+    if content is None:
         return "finish", content
+    if "REGENERATE" in content:
+        return "regenerate", content.split("REGENERATE", 1)[1].strip()  # new code
+    match = _REGENERATE_LINE_RE.search(content)
+    if match:
+        return "regenerate", content[match.end():].strip()
+    if _CODE_FENCE_RE.search(content):
+        print("[multi-turn] reply has code but no REGENERATE keyword; treating it as REGENERATE")
+        return "regenerate", content.strip()
+    return "finish", content
 
 
 def _get_visual_feedback(

@@ -22,6 +22,25 @@ from capx.utils.depth_utils import depth_color_to_pointcloud
 os.environ.setdefault("MUJOCO_GL", "egl")
 
 
+def reseed_robosuite(robosuite_env: Any, seed: int) -> None:
+    """Make a robosuite episode reproducible from `seed`.
+
+    `reset(seed=...)` used to set only the wrapper's own `_rng`; the robosuite env's `rng`
+    (which its placement samplers hold a reference to) was fixed at construction, so the same
+    seed gave different scenes in different processes and the LLM and hard-coded runs never saw
+    the same scenes. The samplers keep the Generator object itself, so its state is reset in
+    place rather than replacing it. The global numpy RNG is seeded too, for code paths that
+    draw from np.random directly.
+    """
+    fresh = np.random.default_rng(seed)
+    rng = getattr(robosuite_env, "rng", None)
+    if isinstance(rng, np.random.Generator):
+        rng.bit_generator.state = fresh.bit_generator.state
+    elif robosuite_env is not None:
+        robosuite_env.rng = fresh
+    np.random.seed(int(seed) % (2**32))
+
+
 class RobosuiteBaseEnv(BaseEnv):
     """Base class for single-arm Robosuite Franka environments.
 
