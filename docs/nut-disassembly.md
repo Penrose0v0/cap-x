@@ -43,6 +43,93 @@ Prompt fixes (`variant_prompts.py`, `TASK_PROMPT_FIXES["nut_disassembly"]`): col
 drop "brown" (nut_assembly's fix); target_object_swap renames nut and peg to round;
 `both_nuts` rewrites the Goal line for both nuts.
 
+## moving_all_slow / moving_all_fast (moving pegs, 2026-12-14)
+
+nut_disassembly inherits `moving_all_*` from nut_assembly but not `moving_target_*`. A carrier
+under the seated nut would drag it off the peg. Under `moving_all_*` nothing carries the nut
+(`_moving_target_object()` is None). Instead:
+
+- Both pegs slide, each on its own straight ~20 cm path at 3 or 6 cm/s, driven the same way
+  as in nut_assembly (slide joints on the peg bodies, peg/table contact excluded; see
+  nut-assembly-moving.md). The square peg pushes the seated nut along. The ring has about
+  6.7 mm of play around the peg, so the nut trails the peg by up to that much and does not
+  turn. Measured lag: 7-19 mm.
+- Under `distractor_object` the round nut rides on its own carrier. Under `both_nuts` each
+  peg pushes its own nut.
+- Reset order. NutAssemblyVariants' reset runs first, with the path draw deferred
+  (`_seating`). Then the peg slide qpos is zeroed, `_shift_peg` runs, the nut is seated, and
+  only then are the paths drawn (`_reset_moving_carriers`), starting from where the pegs
+  actually are. A peg carrying a scored nut draws its path with the seated nut's footprint
+  (6.5 cm), so the paths keep clear of each other and of the distractor.
+- Success check (`nut_status`):
+  - With moving pegs, `peg_distance_m` is the distance from the nut to the nearest point of
+    either peg's path (`peg_paths()`), and the required distance is
+    `MIN_PEG_PATH_DISTANCE_M` = 0.12 instead of 0.10 from the peg. A nut put down 20 cm from
+    the peg but on its path would be hit later, so it fails.
+  - `nut_status` reports the threshold as `peg_distance_required_m`.
+  - The distractor's drift is measured relative to its carrier (`_carrier_offset`).
+  - The other terms are unchanged: on the table, flat, released, not dropped or flung.
+- Prompt (`_nut_dis_moving_fix`): the square peg "with the brown square nut seated on it, is
+  moving: it pushes the nut along and slides …", the standard moving-target advice, "The
+  other peg moves the same way along its own path", and "put the nut down at least 15 cm away
+  from every point that either peg passes through (each peg's whole 20 cm path)". The
+  `both_nuts` Goal gets its own variant.
+
+### Solver `heuristics/nut_disassembly/solver_s3_movingall.py` (model suffix `movingall`)
+
+Physics issue that shapes it: `close_gripper()` holds the arm still for 1.5 s, and the pads
+have the handle from about 0.4 s in. The peg is driven kinematically, so while the arm is
+held still the peg does not push the clamped ring: it passes through the ring bar. A few mm
+are harmless. A few cm leave the ring hooked on the peg, and the lift then tears the nut out
+of the pads. Clamping in the middle of a peg leg failed every time.
+
+1. Observation. From the home pose, every 1.5 s:
+   - Both pegs: brass square peg via R-B >= 40, steel round peg via R-B <= 20.
+   - The seated nut around the square peg (`detect_seated_nut`).
+   - This continues until the square peg's triangle-wave model has a reversal in the sampled
+     window.
+   - `SeatedNutModel` predicts the hole from the peg model plus the measured play
+     (backlash): the nut trails the peg along its motion and stays put for the first 2 x
+     backlash of peg travel after a reversal.
+2. Grasp timed to a reversal (`intercept_at_reversal`):
+   - The pads clamp `clamp_lead` before a peg reversal, so the peg crosses the ring's play
+     while the arm is held still. The lead splits the remaining overrun evenly between the two
+     ring bars: about 0.22 s at 3 cm/s, 0.29 s at 6 cm/s.
+   - Reversal choice: hand within 0.78 m of the base first, then a feasible contact plan,
+     then within 0.70 m, then earliest. No reversal later than 32 s, so the put-down fits in
+     the 50 s horizon.
+   - Fine timing at the hover: 1.5 s waits, then wrist-roll dithers (joint 7 out and back,
+     no IK, so the `move_duration` model holds), then a descent timed with that model.
+   - If the touchdown would be more than 0.45 s late, aim at the next reversal.
+3. Tracking lift. Four steps up to 17.5 cm (ring above the peg top). Each step's hand target
+   is the peg's predicted position plus the grasp's hand-to-hole offset, so the ring stays
+   centred on the moving peg.
+4. Put down at the grid spot nearest the hand that is at least 15 cm from every point either
+   peg can reach. Each path is reconstructed from that peg's samples: the 20 cm path must
+   contain the observed span. Then lower, release and retract.
+5. One retry, only before 24 s. Without a nut in hand, the solver stops rather than carry
+   air.
+
+Offline results (scratch harness, a fresh env per seed, n=10 per speed, seeds 0-9):
+
+| preset | success | failures |
+|---|---|---|
+| moving_all_slow | 8/10 | seed 6: the only reachable reversal leaves the grasp spot about 0.71-0.88 m from the base, the hover is late, and the replanned grasps miss. Seed 8: grasp spot 0.73 m out, the pads close on nothing. |
+| moving_all_fast | 5/10 | The pads clamp on time, but at 6 cm/s the peg overruns the ring's play by 1-2.5 cm during the 1.1 s clamp. The nut slides about 1 cm along the handle in the pads, and the lift then loses it (tilt 3-4 deg, then it drops back onto the peg). The retries mostly find the nut knocked off the peg or start too late. |
+
+baseline with the same solver (static fallback): 2/2. The static `solver_s3.py` on
+moving_all_slow: 0/3.
+
+Open issues:
+
+- The kinematic peg drive passes through a clamped ring rather than pushing it or the arm.
+  A force-limited peg actuator would be more physical, but it is a change to
+  variant_dynamic's carrier drive.
+- Fast is limited by close_gripper's fixed 1.5 s with the arm held still. The API has no
+  way to keep tracking while the gripper closes.
+- The solver handles only the square nut (no `both_nuts` or `target_object_swap` with
+  moving pegs).
+
 ## Files
 
 | Piece | Path |
@@ -50,7 +137,7 @@ drop "brown" (nut_assembly's fix); target_object_swap renames nut and peg to rou
 | Simulator + success check | `capx/envs/simulators/robosuite_nut_disassembly_variants.py` (`NutDisassemblyVariants`, subclass of `NutAssemblyVariants`) |
 | Code env + prompt | `capx/envs/tasks/franka/franka_nut_disassembly.py` |
 | Configs | `env_configs/nut_disassembly/franka_robosuite_nut_disassembly_variants.yaml`, `..._variants_multiturn.yaml` |
-| Hard-coded S3 solvers | `heuristics/nut_disassembly/solver_s3.py` (square nut), `solver_s3_hard.py` (both_nuts) |
+| Hard-coded S3 solvers | `heuristics/nut_disassembly/solver_s3.py` (square nut), `solver_s3_hard.py` (both_nuts), `solver_s3_movingall.py` (moving_all_*) |
 | Tests | `tests/test_nut_disassembly_env.py` |
 
 Shared-file edits: registrations in `capx/envs/simulators/__init__.py` and

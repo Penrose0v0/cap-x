@@ -8,6 +8,7 @@
 #   TOTAL_TRIALS          trials per cell, or a path to a TSV of "<task> <variant> <n>" lines
 #   OUTPUT_PREFIX         outputs/<prefix>_<variant>/...
 #   SWEEP_LOG_PREFIX      /tmp/<prefix>_<task>.log (and <prefix>_shared_<service>.log)
+#   SWEEP_LOG_TAG         optional suffix for the worker/proxy log names, so two sweeps running at once do not overwrite each other's logs
 #   SWEEP_SERVER_URL      chat/completions endpoint the run_batch workers query
 #   SWEEP_APIS_OVERRIDE   "" (yaml default), "S3", or an explicit API class name
 #   SWEEP_TASK_CONFIG_SUFFIX  "" (the task's *_variants.yaml) or e.g. "_multiturn" (its *_variants_multiturn.yaml)
@@ -229,7 +230,7 @@ sweep_run_task_worker() {
     local task_cfg="$1" task_short_name="$2" model="$3"
     local task_name
     task_name=$(basename "$task_cfg" .yaml)
-    local worker_log="/tmp/${SWEEP_LOG_PREFIX}_${task_name}.log"
+    local worker_log="/tmp/${SWEEP_LOG_PREFIX}${SWEEP_LOG_TAG:-}_${task_name}.log"
     : > "$worker_log"
 
     local -a variants_to_run=("${ALL_VARIANTS[@]}")
@@ -260,7 +261,7 @@ sweep_run_task_worker() {
         # first EGL device that initializes, which on a shared box can be a GPU saturated by
         # someone else -- the workers then die on driver OOM and run_batch hangs on its dead pool.
         MUJOCO_EGL_DEVICE_ID="${SHARED_SERVICES_GPU}" \
-        uv run --frozen python -m capx.envs.scripts.run_batch \
+        UV_NO_SYNC=1 uv run --frozen python -m capx.envs.scripts.run_batch \
             --args.config-paths "$tmp_cfg" \
             --args.models "${model}" \
             --args.server-url "${SWEEP_SERVER_URL}" \

@@ -120,6 +120,42 @@ trial had stacked the cube on an earlier turn, kept going, and knocked the stack
 (counted as a failure: the last saved turn is what the trial ends with). Multi-turn crashes
 are generated-code exceptions on the last turn.
 
+## moving_all_slow / moving_all_fast: the green cube moves too (2026-12-14)
+
+"Everything that rests on the table moves, each independently" (variant_dynamic.py,
+`move_all`). Under these presets cubeB, cubeC (`stack_3_cubes`) and any distractor get their
+own hidden carrier (contact bits 4, 8, 16; cubeA keeps 2), their own random direction and
+phase, the same speed and span as cubeA.
+
+| | |
+|---|---|
+| Wiring | `StackVariants._moving_secondary_objects()` = [cubeB, cubeC, distractors]. Footprint radii for the path-vs-path test: cubeA 2.5 cm (`MOVING_TARGET_RADIUS_M`), cubeB 3 cm, cubeC 2.5 cm, cylinder 2 cm; with the carrier's 2 cm margin cubeA's and cubeB's centre lines stay >= 7.5 cm apart (faces touch at 4.5, corners at 6.3). Under move_all cubeA's own obstacles are the secondaries' start spots with the same sums (else cubeB's start could lie closer to cubeA's path than its own path is allowed to), and each secondary also avoids the other secondaries' start spots (`_moving_secondary_obstacles`; the mixin only checks earlier movers' paths). 256 direction draws (`_MOVING_TARGET_ATTEMPTS`). moving_target_* is unchanged (same obstacles, same draws). |
+| Unsatisfiable starts | When the sampler puts the two cubes closer than 7.5 cm no direction is clear; the carrier keeps the least bad (`clearance_m` down to -0.011 in the 2-cube scene, -0.02 with stack_3_cubes + distractor). No cube-cube contact seen in 8-13 s probes of ~20 scenes (2-4 movers). |
+| Success | Unchanged. A red cube set on the moving green cube rides along (test: teleported on cubeB at 6 cm/s, 3 s, stays within 5 mm and counts). |
+| Prompt | Goal line + moving sentence for the red cube + "The green cube is moving too, independently of the red cube: it slides back and forth along its own straight line (its own direction, over about 20 cm, at the same speed). Observe it the same way, and set the red cube down on the green cube where the green cube will be when the red cube touches it, not where it was seen; once the red cube rests on it, the red cube rides along. Any other object on the table may be moving too, each along its own path." |
+| Tests | `tests/test_cube_stack_moving.py` (moving_all part): distinct bits and per-cube contact affinities, both cubes follow their carriers within 8 mm and never touch, path clearance over 6 seeds, cubeC / distractor secondaries, the riding red cube, prompt text. |
+
+Hard-coded solver: `heuristics/cube_stack/solver_s3_movingall.py` (model
+`heuristic/cube_stack_movingall`, sweep `SOLVER_SUFFIX=movingall`; one token, the stub
+server splits model names at the last underscore). It imports `solver_s3_moving.py` and
+changes three things: (1) both cubes are tracked from the home pose, sampling until both
+MotionModels have seen a reversal; roles by the taller top (cubeB 1 cm higher in every
+frame), predictions only as a fallback; frames with a cube cut by the image border are
+skipped. (2) The grasp intercept is the moving_target solver's; reach waits are planned
+(first start time whose arrival is within 0.74 m, else the smallest reach). (3) The place is
+a second intercept with every move planned on its predicted duration: a blocking joint move
+returns after 0.10 + 0.25 ln(|dq| / 0.02) s (within one control step over ~150 moves), so IK
+is solved for a guessed arrival, the duration predicted from the joints, the aim re-timed,
+the closest of 3 IK answers kept (the service warm-starts and alternates branches); release
+1 cm above cubeB's top, the fingers closing across cubeB's motion (with the grasp yaw the
+leading finger knocked the cube off in 5 of 8 fast trials), retract straight up.
+
+Offline harness, final code, two rng streams, n = 25 per speed: slow 25/25, fast 24/25. The
+fast failure is a tilted grasp (cube caught on a corner, wedged in the fingers at release,
+dropped beside cubeB). Release offset to cubeB's centre 0-2.2 cm. The solver was not run on
+moving_target_* (use `solver_s3_moving.py` there) or on the stack_3_cubes / distractor
+compositions. Not yet swept through the CLI pipeline.
+
 ## Known limits / open decisions
 
 - The static solver's offline baseline rate is noisy (4/8 to 7/8 on the same seeds in

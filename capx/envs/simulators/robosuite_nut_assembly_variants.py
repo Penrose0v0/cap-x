@@ -10,7 +10,9 @@ perturbations, applied on top of the vanilla task.
 
 from __future__ import annotations
 
+import math
 import os
+import xml.etree.ElementTree as ET
 from typing import Any, Sequence
 
 import numpy as np
@@ -29,7 +31,13 @@ from viser.extras import ViserUrdf
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv, reseed_robosuite
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
-from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin, build_carrier
+from capx.envs.simulators.variant_latency import LATENCY_PRESETS
+from capx.envs.simulators.variant_dynamic import (
+    MOVING_TARGET_KEY,
+    MOVING_TARGET_PRESETS,
+    MovingTargetMixin,
+    moving_target_config,
+)
 from capx.envs.simulators.variants_common import VariantMixin
 from capx.utils.camera_utils import obs_get_rgb
 from capx.utils.depth_utils import depth_color_to_pointcloud
@@ -110,12 +118,16 @@ VARIATIONS: dict[str, dict[str, Any]] = {
 
 VARIATIONS.update(CAMERA_ORBIT_PRESETS)
 VARIATIONS.update(ACTION_NOISE_PRESETS)
-# Dynamic-task presets (variant_dynamic.py): the active nut (the square nut, or the round one
-# under target_object_swap) slides across the table on a hidden carrier at 0.03 / 0.06 m/s;
-# the pegs are arena fixtures and stay put. Composable with the presets above. Under
-# both_nuts only the square nut moves. nut_disassembly filters these out (its nut starts
-# seated on the peg).
+# Dynamic-task presets (variant_dynamic.py): moving_target_*: the active nut (the square nut,
+# or the round one under target_object_swap) slides across the table on a hidden carrier at
+# 0.03 / 0.06 m/s; the pegs are arena fixtures and stay put. Under both_nuts only the square
+# nut moves. moving_all_*: the active nut as before, plus both pegs (each on its own path,
+# driven through x/y slide joints) and the other nut whenever it is on the table
+# (distractor_object, both_nuts). Composable with the presets above. nut_disassembly keeps
+# only the moving_all_* presets (its nut starts seated on a peg that then moves).
 VARIATIONS.update(MOVING_TARGET_PRESETS)
+# latency_* (variant_latency.py): LLM and perception time advance the simulation.
+VARIATIONS.update(LATENCY_PRESETS)
 
 # Half extent of the carrier slab. The default 0.30 m leaves the pegs (x = 0.23) off the slab
 # when its displacement is negative in x, so a nut seated on a peg would rest half on the
@@ -125,6 +137,27 @@ MOVING_TARGET_CARRIER_HALF_SIZE_M = 0.45
 # 2 cm) plus the moving nut's own 8 cm handle reach; the other nut when it is on the table.
 PEG_OBSTACLE_RADIUS_M = 0.05
 NUT_OBSTACLE_RADIUS_M = 0.14
+# moving_all_*: footprint radii for keeping the movers' paths apart (variant_dynamic adds the
+# two radii plus its 2 cm margin): a nut reaches 7.9 cm from its centre (handle tip) at any
+# yaw, a peg 2.3 cm (the square peg's corner).
+NUT_FOOTPRINT_RADIUS_M = 0.08
+PEG_FOOTPRINT_RADIUS_M = 0.023
+PEG_BODY_NAMES = ("peg1", "peg2")
+# Moving pegs stay within PEG_MAX_REACH_M of the robot base (path end points; the walls below
+# are tangents to that circle every PEG_REACH_WALL_STEP_DEG, so up to ~0.9 % more between two
+# tangent points). The pegs stand 0.79-0.80 m from the base; a top-down hand at table height
+# reaches ~0.78 m (PyRoKi IK, measured), at 17 cm above the table ~0.81 m, and the handle of a
+# nut on its peg is 5-8 cm nearer the robot than the peg. Without this a sweep could carry a
+# peg out to 0.88 m (x = 0.32, the table margin), where neither the insertion nor
+# nut_disassembly's handle grasp can be reached.
+PEG_MAX_REACH_M = 0.83
+PEG_REACH_WALL_STEP_DEG = 15.0
+# Whole-set path redraws under moving_all_* before keeping an unclear set (see
+# NutAssemblyVariants._reset_moving_carriers).
+MOVING_ALL_REDRAWS = 30
+# Mass of a moving peg's collision geom: heavy, like the carrier slab, so the gripper or a
+# nut pushing on it does not visibly perturb it between two kinematic writes.
+PEG_DENSITY = 10000
 
 
 class NutAssemblyVariants(MovingTargetMixin, VariantMixin, NutAssemblySquare):
@@ -150,7 +183,9 @@ class NutAssemblyVariants(MovingTargetMixin, VariantMixin, NutAssemblySquare):
           round nut present, both must be inserted). A difficulty knob, not a perturbation --
           see the VARIATIONS["both_nuts"] note on why it doesn't compose with the other presets.
         - moving_target (dict, via the moving_target_* presets): the active nut slides across
-          the table on a hidden carrier (variant_dynamic.py); the pegs do not move.
+          the table on a hidden carrier (variant_dynamic.py); the pegs do not move. Under
+          moving_all_* (cfg `move_all`) both pegs move too, and so does the other nut when it
+          is on the table, each on its own path.
 
     Pick one of the ~10 named presets in `VARIATIONS` via `variation`, optionally layering
     ad-hoc tweaks via `variation_overrides`.
@@ -209,15 +244,80 @@ class NutAssemblyVariants(MovingTargetMixin, VariantMixin, NutAssemblySquare):
     def _moving_target_object(self) -> Any:
         return next(obj for obj in self.nuts if obj.name == self._active_nut_name)
 
+    # The moving nut (and its paths' footprint, for the secondaries' path clearance).
+    MOVING_TARGET_RADIUS_M = NUT_FOOTPRINT_RADIUS_M
+
     def _install_moving_target(self) -> None:
-        cfg = dict(self.variation_config)
-        if cfg.get("moving_target"):
-            cfg["moving_target"] = {"carrier_half_size_m": MOVING_TARGET_CARRIER_HALF_SIZE_M, **cfg["moving_target"]}
-        self._moving_target = build_carrier(
-            cfg, self.model.worldbody, self._moving_target_object(), float(self.table_offset[2])
-        )
+        cfg = self.variation_config.get(MOVING_TARGET_KEY)
+        if cfg:
+            # A wider slab (see MOVING_TARGET_CARRIER_HALF_SIZE_M), for every carrier.
+            self.variation_config[MOVING_TARGET_KEY] = {"carrier_half_size_m": MOVING_TARGET_CARRIER_HALF_SIZE_M, **cfg}
+            if cfg.get("move_all"):
+                self._prepare_moving_pegs()
+        super()._install_moving_target()
+
+    def _prepare_moving_pegs(self) -> None:
+        """The pegs are static arena bodies sunk 5 cm into the table (their 20 cm box/cylinder
+        is centred 5 cm above the table top). MuJoCo never collides two static bodies, but a
+        peg with slide joints is no longer static: exclude peg-table contact (it would be a
+        5 cm penetration), and make the peg heavy."""
+        for name in PEG_BODY_NAMES:
+            self.model.contact.append(ET.Element("exclude", attrib={"body1": name, "body2": "table"}))
+            body = find_elements(self.model.worldbody, tags="body", attribs={"name": name}, return_first=True)
+            for geom in body.findall("geom"):
+                if geom.get("contype", "1") != "0" or geom.get("conaffinity", "1") != "0":
+                    geom.set("density", str(PEG_DENSITY))
+
+    def _moving_secondary_objects(self) -> list[Any]:
+        # The other nut, when it is on the table (cleared nuts sit at (10, 10, 10)).
+        if self.variation_config.get("both_nuts") or any(
+            DISTRACTOR_NUT_NAMES[key] != self._active_nut_name for key in self.variation_config.get("distractor_classes", [])
+        ):
+            return [obj for obj in self.nuts if obj.name != self._active_nut_name]
+        return []
+
+    def _moving_secondary_bodies(self) -> list[str]:
+        return list(PEG_BODY_NAMES)
+
+    def _moving_object_radius(self, obj: Any) -> float:
+        return PEG_FOOTPRINT_RADIUS_M if isinstance(obj, str) else NUT_FOOTPRINT_RADIUS_M
+
+    def _reset_moving_carriers(self) -> None:
+        """variant_dynamic draws the paths one after the other (each keeps clear of the earlier
+        ones and keeps the least bad of its draws when none is clear). With the pegs held
+        within reach of the robot an early path often leaves no room for a later one, so the
+        whole set is redrawn until every path is clear (MOVING_ALL_REDRAWS times at most).
+        moving_target_* (one path) draws once, as before."""
+        cfg = moving_target_config(self.variation_config)
+        for _ in range(MOVING_ALL_REDRAWS if cfg and cfg.get("move_all") else 1):
+            super()._reset_moving_carriers()
+            if min((c.clearance_m for c in self._all_movers()), default=0.0) >= 0.0:
+                return
+
+    def _moving_secondary_obstacles(self, name: str) -> list[tuple[Any, ...]]:
+        if name not in PEG_BODY_NAMES:
+            return []
+        return self._peg_reach_walls()
+
+    def _peg_reach_walls(self) -> list[tuple[Any, ...]]:
+        """Segment obstacles (end, end, radius 0) tangent to a circle around the robot base, so
+        a peg's path stays within PEG_MAX_REACH_M of it (variant_dynamic keeps every path its
+        `obstacle_margin_m` away from an obstacle, so the walls sit that much further out)."""
+        base_xy = np.array(self.sim.data.body_xpos[self.sim.model.body_name2id(self.robots[0].robot_model.root_body)][:2])
+        radius = PEG_MAX_REACH_M + float(moving_target_config(self.variation_config)["obstacle_margin_m"])
+        step = math.radians(PEG_REACH_WALL_STEP_DEG)
+        half_len = radius * math.tan(step / 2.0) + 0.01  # neighbouring walls overlap
+        walls = []
+        for k in range(-6, 7):  # -90 .. +90 deg around the base's +x (towards the table)
+            u = np.array([math.cos(k * step), math.sin(k * step)])
+            t = np.array([-u[1], u[0]])
+            mid = base_xy + radius * u
+            walls.append((mid - half_len * t, mid + half_len * t, 0.0))
+        return walls
 
     def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
+        # The pegs' spots at reset (under moving_all_* the pegs' own paths are then drawn
+        # clear of the nut's, see _moving_object_radius) and the other nut on the table.
         obstacles: list[tuple[Any, float]] = [
             (np.array(self.sim.data.body_xpos[bid][:2]), PEG_OBSTACLE_RADIUS_M)
             for bid in (self.peg1_body_id, self.peg2_body_id)

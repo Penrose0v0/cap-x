@@ -43,8 +43,8 @@ echo "=== Model: ${MODEL} ==="
 
 sweep_start_shared_services
 
-CLAUDE_LOG="/tmp/${SWEEP_LOG_PREFIX}_proxy.log"
-setsid uv run --frozen python -m capx.serving.claude_code_server --port "${CLAUDE_PORT}" > "$CLAUDE_LOG" 2>&1 &
+CLAUDE_LOG="/tmp/${SWEEP_LOG_PREFIX}${SWEEP_LOG_TAG:-}_proxy.log"
+UV_NO_SYNC=1 setsid uv run --frozen python -m capx.serving.claude_code_server --key-file "${CLAUDE_KEY_FILE:-.claudeoauthtoken}" --port "${CLAUDE_PORT}" > "$CLAUDE_LOG" 2>&1 &
 ALL_BG_PIDS+=("$!")
 wait_for_port "claude-code proxy" "${CLAUDE_PORT}" "$!" "$CLAUDE_LOG" "/health"
 echo "=== claude-code proxy ready (model=${MODEL}). ==="

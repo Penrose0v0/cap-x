@@ -282,10 +282,62 @@ def _restack_moving_fix(cm_per_s: int) -> list[tuple[str, str]]:
         "The stack is moving: the red cube, with the green cube riding on top of it,", cm_per_s,
         extra="Both cubes move together until you lift one off; whatever you set down on the table stays where you put it.").replace("is moving: it slides", "slides"))]
 
+# moving_all_* (variant_dynamic.py): everything on the table moves, each object on its own
+# path. Single-object tasks: the moving_target text plus one sentence; cube_stack replaces
+# "The green cube does not move." with the moving base cube. Keyed right after the
+# moving_target entries (table order), so the colour/shape and latency fixes edit the result.
+_MOVING_ALL_OTHERS = "Any other object on the table may be moving too, each along its own path."
+_STACK_ALL_EXTRA = (
+    "The green cube is moving too, independently of the red cube: it slides back and forth along"
+    " its own straight line (its own direction, over about 20 cm, at the same speed). Observe it"
+    " the same way, and set the red cube down on the green cube where the green cube will be"
+    " when the red cube touches it, not where it was seen; once the red cube rests on it, the"
+    " red cube rides along. " + _MOVING_ALL_OTHERS
+)
+
+
+def _moving_all_fix(fix: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    return [(find, replace + " " + _MOVING_ALL_OTHERS) for find, replace in fix]
+
+
+# nut_assembly moving_all_*: the nut moves as under moving_target_*, and both pegs move too.
+_NUT_ALL_EXTRA = (
+    "The pegs are moving too, independently of the nut and of each other: each peg slides back and"
+    " forth along its own straight line (its own direction, over about 20 cm, at the same speed)."
+    " Observe the target peg the same way, and lower the nut over it where the peg will be when"
+    " the nut comes down onto it, not where it was seen; once the nut is around the peg it moves"
+    " along with it. " + _MOVING_ALL_OTHERS
+)
+
+
+# nut_disassembly moving_all_*: no object slides on its own; the pegs move and push their
+# seated nuts along. Listed after both_nuts in the table (both_nuts rewrites the Goal line),
+# so this has a find/replace pair for either Goal line, then the colour/shape fixes edit it.
+def _nut_dis_moving_fix(cm_per_s: int) -> list[tuple[str, str]]:
+    extra = (
+        "The other peg moves the same way along its own path. The pegs keep moving after the nut is"
+        " off: put the nut down at least 15 cm away from every point that either peg passes through"
+        " (each peg's whole 20 cm path), so that no peg can run into it. " + _MOVING_ALL_OTHERS
+    )
+    one = moving_target_sentence(
+        "The square peg, with the brown square nut seated on it, is moving: it pushes the nut along, and it", cm_per_s, extra=extra
+    ).replace("is moving: it pushes the nut along, and it is moving: it slides", "is moving: it pushes the nut along and slides")
+    both = moving_target_sentence(
+        "Both pegs are moving, each pushing its seated nut along: each peg", cm_per_s,
+        extra="The pegs keep moving after the nuts are off: put each nut down at least 15 cm away from every"
+        " point that either peg passes through (each peg's whole 20 cm path), so that no peg can run into it. "
+        + _MOVING_ALL_OTHERS,
+    ).replace("each peg is moving: it slides", "each peg slides along its own path").replace(" it keeps moving", " each keeps moving").replace("Observe it at", "Observe each peg at")
+    both_goal = _NUT_DIS_BOTH_FIX[0][1]
+    return [(_NUT_DIS_GOAL, _NUT_DIS_GOAL + one), (both_goal, both_goal + both)]
+
+
 TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
     "cube_stack": {
         "moving_target_slow": _moving_fix(_STACK_GOAL, "The red cube", 3, "The green cube does not move."),
         "moving_target_fast": _moving_fix(_STACK_GOAL, "The red cube", 6, "The green cube does not move."),
+        "moving_all_slow": _moving_fix(_STACK_GOAL, "The red cube", 3, _STACK_ALL_EXTRA),
+        "moving_all_fast": _moving_fix(_STACK_GOAL, "The red cube", 6, _STACK_ALL_EXTRA),
         "color_shift_mild": _STACK_COLOR_FIX,
         "color_shift_strong": _STACK_COLOR_FIX,
         "compound_hard": _STACK_COLOR_FIX,
@@ -294,6 +346,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
     "cube_restack": {
         "moving_target_slow": _restack_moving_fix(3),
         "moving_target_fast": _restack_moving_fix(6),
+        "moving_all_slow": _moving_all_fix(_restack_moving_fix(3)),
+        "moving_all_fast": _moving_all_fix(_restack_moving_fix(6)),
         "color_shift_mild": _RESTACK_COLOR_FIX,
         "color_shift_strong": _RESTACK_COLOR_FIX,
         "compound_hard": _RESTACK_COLOR_FIX,
@@ -302,6 +356,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
     "cube_unstack": {
         "moving_target_slow": _unstack_moving_fix(3),
         "moving_target_fast": _unstack_moving_fix(6),
+        "moving_all_slow": _moving_all_fix(_unstack_moving_fix(3)),
+        "moving_all_fast": _moving_all_fix(_unstack_moving_fix(6)),
         "unstack_3_cubes": _UNSTACK_TOWER_FIX,
         "color_shift_mild": _UNSTACK_COLOR_FIX,
         "color_shift_strong": _UNSTACK_COLOR_FIX,
@@ -311,6 +367,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
     "cube_lifting": {
         "moving_target_slow": _lift_moving_fix(3),
         "moving_target_fast": _lift_moving_fix(6),
+        "moving_all_slow": _moving_all_fix(_lift_moving_fix(3)),
+        "moving_all_fast": _moving_all_fix(_lift_moving_fix(6)),
         "color_shift_mild": _LIFT_COLOR_FIX,
         "color_shift_strong": _LIFT_COLOR_FIX,
         "compound_hard": _LIFT_COLOR_FIX,
@@ -326,6 +384,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
     "nut_assembly": {
         "moving_target_slow": _moving_fix(_NUT_GOAL, "The brown square nut", 3, "The pegs do not move."),
         "moving_target_fast": _moving_fix(_NUT_GOAL, "The brown square nut", 6, "The pegs do not move."),
+        "moving_all_slow": _moving_fix(_NUT_GOAL, "The brown square nut", 3, _NUT_ALL_EXTRA),
+        "moving_all_fast": _moving_fix(_NUT_GOAL, "The brown square nut", 6, _NUT_ALL_EXTRA),
         "color_shift_mild": _NUT_COLOR_FIX,
         "color_shift_strong": _NUT_COLOR_FIX,
         "compound_hard": _NUT_COLOR_FIX,
@@ -333,6 +393,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
     },
     "nut_disassembly": {
         "both_nuts": _NUT_DIS_BOTH_FIX,
+        "moving_all_slow": _nut_dis_moving_fix(3),
+        "moving_all_fast": _nut_dis_moving_fix(6),
         "color_shift_mild": _NUT_COLOR_FIX,
         "color_shift_strong": _NUT_COLOR_FIX,
         "compound_hard": _NUT_COLOR_FIX,
@@ -353,6 +415,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
     "two_arm_handover": {
         "moving_target_slow": _moving_fix(_HANDOVER_GOAL, "The hammer", 3),
         "moving_target_fast": _moving_fix(_HANDOVER_GOAL, "The hammer", 6),
+        "moving_all_slow": _moving_all_fix(_moving_fix(_HANDOVER_GOAL, "The hammer", 3)),
+        "moving_all_fast": _moving_all_fix(_moving_fix(_HANDOVER_GOAL, "The hammer", 6)),
         "target_object_swap": _HANDOVER_SHAPE_FIX,
         "harder_handover": [
             ("at least 0.10 m above the table", "at least 0.16 m above the table"),
@@ -366,11 +430,50 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
     "two_arm_lift": {
         "moving_target_slow": _moving_fix(_TWO_ARM_LIFT_GOAL, "The pot", 3),
         "moving_target_fast": _moving_fix(_TWO_ARM_LIFT_GOAL, "The pot", 6),
+        "moving_all_slow": _moving_all_fix(_moving_fix(_TWO_ARM_LIFT_GOAL, "The pot", 3)),
+        "moving_all_fast": _moving_all_fix(_moving_fix(_TWO_ARM_LIFT_GOAL, "The pot", 6)),
     },
     "two_arm_putdown": {
         "target_object_swap": _PUTDOWN_POT_SWAP_FIX,
     },
 }
+
+
+# ----------------------- latency_* (variant_latency.py) -----------------------
+# Under a latency preset perception and the model's own thinking take simulated time, so the
+# moving-object sentence's "perception calls take no simulated time" is replaced. Added to
+# every task with a moving preset, after its moving entries (table order), so the find text
+# is the already-extended Goal line; a no-op for a static scene (nothing to replace).
+_PERCEPTION_FREE_SENTENCES = [
+    " perception calls (sample_grasp_pose, get_object_pose, get_observation) take no"
+    " simulated time, so two perceptions with no motion in between see the same position.",
+    " perception calls (sample_grasp_pose) take no simulated time, so two perceptions with"
+    " no motion in between see the same cube position.",
+]
+_LATENCY_SENTENCES = {
+    "latency_fixed": (
+        " perception calls (sample_grasp_pose, get_object_pose, get_observation and the like)"
+        " take simulated time too, about 0.5 s each, and their answer shows the scene as it was"
+        " when the call started. Your own thinking takes simulated time as well: about 5 s pass"
+        " between the moment the scene was observed for you and the moment the code you write"
+        " starts running, so the image and printed positions you are given are already out of"
+        " date when your code starts."
+    ),
+    "latency_wallclock": (
+        " perception calls (sample_grasp_pose, get_object_pose, get_observation and the like)"
+        " take simulated time too, as long as they take in real time (typically one to a few"
+        " seconds each), and their answer shows the scene as it was when the call started. Your"
+        " own thinking takes simulated time as well: all the time you spend writing a reply"
+        " (often tens of seconds) passes before the code you write starts running, so the"
+        " image and printed positions you are given are already out of date when your code"
+        " starts."
+    ),
+}
+for _task, _fixes in TASK_PROMPT_FIXES.items():
+    if not any(name.startswith("moving_") for name in _fixes):
+        continue
+    for _preset, _sentence in _LATENCY_SENTENCES.items():
+        _fixes[_preset] = [(old, _sentence) for old in _PERCEPTION_FREE_SENTENCES]
 
 
 def resolve_prompt(task: str, variation: str | list[str]) -> str | None:
@@ -392,8 +495,11 @@ def resolve_prompt(task: str, variation: str | list[str]) -> str | None:
     if not active_fixes:
         return None
 
-    text = TASK_PROMPTS[task]
+    base = TASK_PROMPTS[task]
+    text = base
     for fix_list in active_fixes:
         for find, replace in fix_list:
             text = text.replace(find, replace)
-    return text
+    # A preset whose fixes did not apply (latency_* on a static scene) needs no corrected
+    # prompt: keep the yaml's own (which may differ from the class prompt).
+    return None if text == base else text

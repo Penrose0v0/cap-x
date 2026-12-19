@@ -42,6 +42,7 @@ from capx.envs.simulators.variant_camera import (
     capture_camera_reference,
 )
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
+from capx.envs.simulators.variant_latency import LATENCY_PRESETS
 from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin
 from capx.envs.simulators.variants_common import VariantMixin
 from capx.utils.camera_utils import obs_get_rgb
@@ -133,6 +134,8 @@ VARIATIONS.update(ACTION_NOISE_PRESETS)
 # difficulty knob like harder_handover, not a perception perturbation. two_arm_handback
 # (robosuite_handback_variants.py) filters them out: its hammer starts in Arm 1's hand.
 VARIATIONS.update(MOVING_TARGET_PRESETS)
+# latency_* (variant_latency.py): LLM and perception time advance the simulation.
+VARIATIONS.update(LATENCY_PRESETS)
 
 
 class TwoArmHandoverVariants(MovingTargetMixin, VariantMixin, TwoArmHandover):
@@ -448,17 +451,36 @@ class TwoArmHandoverVariants(MovingTargetMixin, VariantMixin, TwoArmHandover):
     # of the x axis.
     _MOVING_TARGET_ATTEMPTS = 256
 
+    def _moving_table_half_xy(self) -> np.ndarray:
+        # TwoArmHandover's arena is `table_true_size` (y shrunk to a quarter: a 0.8 x 0.3 m
+        # bridge between the arms, centred on table_offset, y = -0.45 m) while table_full_size
+        # is only used to place the robot bases. The mixin centres the slabs on table_offset.
+        return np.asarray(self.table_true_size, dtype=np.float64)[:2] / 2.0
+
+    # moving_all_*: the distractor cylinder moves too (the mixin's default secondary). Its path
+    # keeps the hammer's footprint (half the handle length, as below) plus its own 2 cm (+ the
+    # margin) from the hammer's path; the sums equal the obstacle radii below, so a start spot
+    # that is clear of the hammer's path leaves the cylinder a clear direction (when the narrow
+    # table allows one at all: otherwise the least bad, clearance_m < 0).
+    @property
+    def MOVING_TARGET_RADIUS_M(self) -> float:  # type: ignore[override]
+        return float(self.hammer.handle_length) / 2.0
+
+    def _moving_object_radius(self, obj: Any) -> float:
+        return 0.02
+
     def _install_moving_target(self) -> None:
+        # Every slab is centred on the table and moves with its object, so an object is only
+        # carried if its start spot lies within carrier_half_size_m (0.30) of the table centre;
+        # the distractor spawns at x -0.35..-0.25 from the table centre, partly off a 0.30 slab. moving_all_* only: a 0.45 m slab covers it (it is
+        # invisible and touches nothing but its own object, so its size changes nothing else).
+        cfg = self.variation_config.get("moving_target")
+        if cfg and cfg.get("move_all"):
+            self.variation_config = {
+                **self.variation_config,
+                "moving_target": {**cfg, "carrier_half_size_m": max(float(cfg.get("carrier_half_size_m", 0.30)), 0.45)},
+            }
         super()._install_moving_target()
-        if self.moving_target is None:
-            return
-        # MovingTargetCarrier.install puts the slab body at world xy (0, 0), the table centre of
-        # every single-arm task; here the table is centred on table_offset (y = -0.45 m), so the
-        # slab would lie off the table with only its edge under the hammer. Re-centre it: the
-        # slide joints (and the trajectory written to them) are relative to the body origin.
-        body = find_elements(root=self.model.worldbody, tags="body", attribs={"name": self.moving_target.name}, return_first=True)
-        pos = [float(v) for v in body.get("pos").split()]
-        body.set("pos", array_to_string([self.table_offset[0], self.table_offset[1], pos[2]]))
 
     def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
         # A distractor cylinder (radius 2 cm) sits in x [-0.35, -0.25] of the table, off the
@@ -474,25 +496,6 @@ class TwoArmHandoverVariants(MovingTargetMixin, VariantMixin, TwoArmHandover):
             (self.sim.data.body_xpos[self.sim.model.body_name2id(obj.root_body)][:2], 0.02 + half_length)
             for obj in self.distractor_objects
         ]
-
-    def _reset_internal(self) -> None:
-        # MovingTargetMixin._reset_internal keeps the sweep inside `table_full_size`, but
-        # TwoArmHandover's arena is `table_true_size` (y shrunk to a quarter: a 0.8 x 0.3 m bridge
-        # between the arms, centred on table_offset) while table_full_size is only used to place
-        # the robot bases. Skip the mixin's version of the carrier reset and run it with the true
-        # table and more direction draws (few directions fit a 20 cm sweep on a 30 cm wide table).
-        super(MovingTargetMixin, self)._reset_internal()
-        if self.moving_target is not None:
-            self.sim.forward()
-            self.moving_target.reset(
-                self.sim,
-                self.rng,
-                start_xy=self._moving_target_start_xy(),
-                obstacles=self._moving_target_obstacles(),
-                attempts=self._MOVING_TARGET_ATTEMPTS,
-                table_center_xy=np.asarray(self.table_offset, dtype=np.float64)[:2],
-                table_half_xy=np.asarray(self.table_true_size, dtype=np.float64)[:2] / 2.0,
-            )
 
 
 class RobosuiteHandoverVariantsEnv(RobosuiteBaseEnv):

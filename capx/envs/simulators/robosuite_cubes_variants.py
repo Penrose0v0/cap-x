@@ -27,7 +27,8 @@ from robosuite.utils.placement_samplers import UniformRandomSampler
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv, reseed_robosuite
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
-from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin
+from capx.envs.simulators.variant_latency import LATENCY_PRESETS
+from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin, moving_target_config
 from capx.envs.simulators.variants_common import VariantMixin
 
 # Object classes usable as a visually-similar swap for cubeA, or as task-irrelevant distractors.
@@ -79,9 +80,12 @@ VARIATIONS.update(CAMERA_ORBIT_PRESETS)
 VARIATIONS.update(ACTION_NOISE_PRESETS)
 # Dynamic-task presets (variant_dynamic.py): the picked cube (cubeA) slides across the table
 # on a hidden carrier at 0.03 / 0.06 m/s; cubeB (and cubeC) stay where they were placed.
+# moving_all_*: cubeB, cubeC and the distractors move too, each on its own carrier.
 # Composable with the presets above; a difficulty knob like stack_3_cubes, not a perception
 # perturbation.
 VARIATIONS.update(MOVING_TARGET_PRESETS)
+# latency_* (variant_latency.py): LLM and perception time advance the simulation.
+VARIATIONS.update(LATENCY_PRESETS)
 
 
 class StackVariants(MovingTargetMixin, VariantMixin, Stack):
@@ -111,7 +115,8 @@ class StackVariants(MovingTargetMixin, VariantMixin, Stack):
     OBS_CAMERA = "robot0_robotview"
     CANONICAL_PROMPT = CANONICAL_PROMPT
     PROMPT_PARAPHRASES = PROMPT_PARAPHRASES
-    # moving_target_* presets carry the picked cube (variant_dynamic.py); the base cube is static.
+    # moving_target_* presets carry the picked cube (variant_dynamic.py); the base cube is
+    # static. moving_all_* move the base cube(s) and distractors as well (see below).
     MOVING_TARGET_ATTR = "cubeA"
 
     def __init__(
@@ -310,14 +315,66 @@ class StackVariants(MovingTargetMixin, VariantMixin, Stack):
 
     def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
         """Things the sliding cubeA must not run into: the base cube(s) and any distractor.
-        Radii are the obstacle's half-diagonal plus cubeA's own (0.028 m for a 4 cm cube, both
-        may be yawed); the carrier adds its 2 cm margin on top."""
+        moving_target_*: radii are the obstacle's half-diagonal plus cubeA's own (0.028 m for a
+        4 cm cube, both may be yawed); the carrier adds its 2 cm margin on top.
+        moving_all_*: every one of them moves too, and its own path must later keep
+        `MOVING_TARGET_RADIUS_M + _moving_object_radius(obj)` (+ margin) from cubeA's path,
+        which is only possible if its start spot does; so that sum is the radius here."""
+        if self._moving_all():
+            return [
+                (self.sim.data.body_xpos[self.sim.model.body_name2id(obj.root_body)][:2],
+                 self.MOVING_TARGET_RADIUS_M + self._moving_object_radius(obj))
+                for obj in self._moving_secondary_objects()
+            ]
         obstacles: list[tuple[Any, float]] = [(self.sim.data.body_xpos[self.cubeB_body_id][:2], 0.045)]
         if self.cubeC_body_id is not None:
             obstacles.append((self.sim.data.body_xpos[self.cubeC_body_id][:2], 0.045))
         # Distractor cylinders have radius 2 cm.
         obstacles.extend((self.sim.data.body_xpos[bid][:2], 0.035) for bid in self._distractor_body_ids)
         return obstacles
+
+    # ----------------------- moving_all_* presets -----------------------
+    # Everything on the table moves, each on its own carrier (variant_dynamic.py): cubeA as the
+    # target, then cubeB, cubeC (stack_3_cubes) and the distractors as secondaries, drawn in
+    # that order, each path clear of every earlier one. A cube set down on cubeB rides on it.
+
+    # Footprint radii for the path-vs-path clearance (the carrier adds its 2 cm margin): the
+    # cube half-sizes plus a little for yaw, 2 cm for the distractor cylinders. cubeA vs cubeB
+    # paths keep >= 7.5 cm between the centre lines (faces touch at 4.5, corners at 6.3).
+    MOVING_TARGET_RADIUS_M = 0.025
+    # Up to four movers in the 36 x 24 cm sampling region (stack_3_cubes + distractor): give
+    # the rejection sampler more draws. Only matters when the first 64 all fail, so the
+    # moving_target_* draws (always clear within 64) are unchanged.
+    _MOVING_TARGET_ATTEMPTS = 256
+
+    def _moving_all(self) -> bool:
+        cfg = moving_target_config(self.variation_config)
+        return bool(cfg and cfg.get("move_all"))
+
+    def _moving_secondary_objects(self) -> list[Any]:
+        objects = [self.cubeB] + ([self.cubeC] if self.cubeC is not None else [])
+        return objects + list(getattr(self, "distractor_objects", []) or [])
+
+    def _moving_object_radius(self, obj: Any) -> float:
+        if obj is self.cubeB:
+            return 0.03
+        if obj is self.cubeC:
+            return 0.025
+        return 0.02
+
+    def _moving_secondary_obstacles(self, name: str) -> list[tuple[Any, float]]:
+        """The start spots of the other secondaries: the mixin keeps a path clear of the
+        EARLIER movers' paths only, so without these cubeB's path (drawn before cubeC's and the
+        distractor's) could run through where a later mover stands, leaving that one no clear
+        direction."""
+        objects = self._moving_secondary_objects()
+        own = next(o for o in objects if o.name == name)
+        return [
+            (self.sim.data.body_xpos[self.sim.model.body_name2id(o.root_body)][:2],
+             self._moving_object_radius(own) + self._moving_object_radius(o))
+            for o in objects
+            if o is not own
+        ]
 
     # ----------------------- Difficulty override -----------------------
 

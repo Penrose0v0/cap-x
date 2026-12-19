@@ -51,6 +51,7 @@ from robosuite.utils.placement_samplers import SequentialCompositeSampler, Unifo
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv, reseed_robosuite
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
+from capx.envs.simulators.variant_latency import LATENCY_PRESETS
 from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin
 from capx.envs.simulators.variants_common import VariantMixin
 from capx.utils.camera_utils import obs_get_rgb
@@ -133,6 +134,8 @@ VARIATIONS.update(ACTION_NOISE_PRESETS)
 # the presets above; a difficulty knob like harder_lift, not a perception perturbation.
 # two_arm_putdown (the pot starts in both hands) filters them out of its own table.
 VARIATIONS.update(MOVING_TARGET_PRESETS)
+# latency_* (variant_latency.py): LLM and perception time advance the simulation.
+VARIATIONS.update(LATENCY_PRESETS)
 
 
 class TwoArmLiftVariants(MovingTargetMixin, VariantMixin, TwoArmLift):
@@ -360,6 +363,29 @@ class TwoArmLiftVariants(MovingTargetMixin, VariantMixin, TwoArmLift):
         self.placement_initializer = composite
 
     # ----------------------- Sim references / reset -----------------------
+
+    # moving_all_*: the distractor cylinder moves too (the mixin's default secondary); its path
+    # keeps the pot's reach plus its own 2 cm (+ the margin) from the pot's path, the same sum
+    # as the obstacle radius below.
+    @property
+    def MOVING_TARGET_RADIUS_M(self) -> float:  # type: ignore[override]
+        return float(self.pot.horizontal_radius)
+
+    def _moving_object_radius(self, obj: Any) -> float:
+        return 0.02
+
+    def _install_moving_target(self) -> None:
+        # Every slab is centred on the table and moves with its object, so an object is only
+        # carried if its start spot lies within carrier_half_size_m (0.30) of the table centre;
+        # the distractor spawns 0.28-0.34 m from the table centre on both axes, partly off a 0.30 slab. moving_all_* only: a 0.45 m slab covers it (it is
+        # invisible and touches nothing but its own object, so its size changes nothing else).
+        cfg = self.variation_config.get("moving_target")
+        if cfg and cfg.get("move_all"):
+            self.variation_config = {
+                **self.variation_config,
+                "moving_target": {**cfg, "carrier_half_size_m": max(float(cfg.get("carrier_half_size_m", 0.30)), 0.45)},
+            }
+        super()._install_moving_target()
 
     def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
         # A distractor cylinder (radius 2 cm) must not be hit by the moving pot; the pot's

@@ -245,8 +245,28 @@ class RobosuiteBaseEnv(BaseEnv):
     def get_current_time_s(self) -> float:
         """Simulated time since the last reset, in seconds (control steps / control
         frequency; the same clock as FrankaLiberoEnv.get_current_time_s). Perception and
-        LLM calls do not advance it, only robot motion does."""
+        LLM calls do not advance it, only robot motion does -- unless a latency_* preset
+        (variant_latency.py) charges them through `advance_time`."""
         return self._sim_step_count / float(self.robosuite_env.control_freq)
+
+    def advance_time(self, seconds: float) -> int:
+        """Let `seconds` of simulated time pass with the arm(s) holding their current command
+        (joint targets and gripper), as when the robot waits for its policy. Steps through
+        `_step_once`, so two-arm envs hold both arms, moving objects keep moving and video
+        frames keep being recorded. Returns the number of control steps taken."""
+        steps = int(round(max(0.0, float(seconds)) * float(self.robosuite_env.control_freq)))
+        # Waiting must not use up the episode's action budget (robosuite's `horizon`, after
+        # which every step raises "executing action in terminated episode", and `max_steps`,
+        # the truncation check of CodeExecutionEnvBase.step): extend both by the steps waited.
+        # CodeExecutionEnvBase.reset restores them (variant_latency.restore_step_budget).
+        if steps > 0:
+            if not hasattr(self, "_latency_budget_base"):
+                self._latency_budget_base = (int(self.robosuite_env.horizon), int(self.max_steps))
+            self.robosuite_env.horizon = int(self.robosuite_env.horizon) + steps
+            self.max_steps = int(self.max_steps) + steps
+        for _ in range(steps):
+            self._step_once()
+        return steps
 
     def step(self, action: Any) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         """Low-level step - not typically called directly in code execution mode."""

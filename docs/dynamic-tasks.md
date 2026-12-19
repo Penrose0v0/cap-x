@@ -31,7 +31,9 @@ Not given the presets, and why:
 - cube_putdown, two_arm_handback, two_arm_putdown: the object starts in the hand; the
   put-down checks want it on the table, not on a carrier. The preset tables they inherit are
   filtered with `is_moving_target_preset`.
-- nut_disassembly: the nut starts seated on a fixed peg.
+- nut_disassembly: the nut starts seated on a peg, so moving_target_* (a carrier under the
+  nut) is not given. moving_all_* is given: there the pegs move and push the seated nut
+  (see the moving_all table below).
 - spill_wipe, spill_spread: the sponge is attached to the gripper and the only table object is
   the stain / marked region. A sliding stain is not a dynamic-manipulation task; a moving tray
   could be added later.
@@ -56,6 +58,30 @@ Not given the presets, and why:
   a reversal has been seen). The grasp is an intercept at the predicted touchdown time.
 - **Sweeps**: TSV plans with the preset names; outputs under
   `outputs/current/<task>_moving/{heur_moving,heur_static_moving,claude_moving,claude_movingmt}_<task>_20261207_<preset>/`.
+
+## moving_all_slow / moving_all_fast (everything on the table moves)
+
+Same speeds; besides the target, every object the env lists in `_moving_secondary_objects()`
+(default: the distractors) or `_moving_secondary_bodies()` (pegs) moves on its own carrier,
+own contact bit, own random direction and phase. Paths are drawn target first, each clear of
+the earlier ones by both footprints + 2 cm; where the start spots make that impossible the
+least bad direction is kept (`clearance_m < 0`). Prompts: the moving_target text plus "Any
+other object on the table may be moving too, each along its own path."; cube_stack's says the
+green cube moves too and that the red cube goes down where the green cube will be.
+
+| Task | Also moves under moving_all | Notes |
+|---|---|---|
+| cube_stack | green cube, blue cube (stack_3_cubes), distractor | tracking solver `solver_s3_movingall.py`: offline 25/25 slow, 24/25 fast (docs/cube-stack-moving.md) |
+| cube_lifting | distractor | distractor spawns 10-13 cm out under moving_all (5-8 cm under the others) so the two paths can keep 7 cm |
+| cube_restack | side cube (stack_3_cubes), distractor | |
+| cube_unstack | distractor | the tower's cubes ride on the bottom cube as before |
+| two_arm_handover | distractor | 0.45 m slabs (the distractor spawns beyond the default 0.30 m slab); narrow table: distractor `clearance_m` -0.03..0, never touched the hammer in tests |
+| two_arm_lift | distractor | 0.45 m slabs (corner spawn spot); `clearance_m` -0.03..0 (the spot is inside the table margin), no contact |
+| nut_assembly | both pegs (`_moving_secondary_bodies`: slide joints on the peg bodies, peg/table contact excluded, paths within 0.83 m of the robot base), the other nut (both_nuts), distractor | success reads the live peg position; tracking solver `solver_s3_movingall.py`: offline 8/10 slow, 11/11 fast (docs/nut-assembly-moving.md) |
+| nut_disassembly | both pegs; the square peg pushes the seated nut (no carrier under it), distractor on its own carrier | inherits only moving_all_* (not moving_target_*); the nut must end 12 cm from every point of either peg's path (prompt: 15 cm); tracking solver `solver_s3_movingall.py` grasps just before a peg reversal: offline 8/10 slow, 5/10 fast (docs/nut-disassembly.md) |
+
+Without a secondary (no distractor, no extra cube) moving_all_* draws exactly the
+moving_target_* trajectory (`tests/test_moving_all.py`).
 
 ## Results
 
@@ -111,8 +137,8 @@ Shared-code issues found while wiring the tasks (none fixed in shared files):
 
 ## Open decisions for the group
 
-- Charge perception calls simulated time (LIBERO-Dynamic latency model)? Easy to add as a
-  preset; changes what the task measures.
+- Latency (perception and LLM time cost simulated time): done 2026-12-14 as the
+  `latency_fixed` / `latency_wallclock` presets, see docs/dynamic-latency.md.
 - The 0.09 m/s tier, curved / zigzag trajectory families, two moving objects per task.
 - A wrist camera: every solver perceives only from poses where the arm is out of the view.
 - The pipeline is not bit-reproducible (PyRoKi IK warm start), so compare solvers on n >= 10.

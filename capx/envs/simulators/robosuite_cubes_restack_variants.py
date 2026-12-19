@@ -51,7 +51,8 @@ from robosuite.utils.transform_utils import quat_multiply
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv, reseed_robosuite
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
-from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin
+from capx.envs.simulators.variant_latency import LATENCY_PRESETS
+from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin, moving_target_config
 from capx.envs.simulators.variants_common import VariantMixin
 
 
@@ -299,6 +300,8 @@ VARIATIONS.update(ACTION_NOISE_PRESETS)
 # ride along through their own friction. Composable with the presets above. cube_unstack
 # builds its table from this one and inherits them.
 VARIATIONS.update(MOVING_TARGET_PRESETS)
+# latency_* (variant_latency.py): LLM and perception time advance the simulation.
+VARIATIONS.update(LATENCY_PRESETS)
 
 
 class RestackVariants(MovingTargetMixin, VariantMixin, Stack):
@@ -440,11 +443,53 @@ class RestackVariants(MovingTargetMixin, VariantMixin, Stack):
         # Nothing else is on the table in the base task; a distractor cylinder (radius 2 cm) or
         # the separately placed blue cubeC of stack_3_cubes must not be run over by the stack
         # (half-diagonal of a 4 cm cube 2.8 cm, plus the riding cube's 1 cm offset).
+        if self._moving_all():
+            # moving_all_*: each of these moves too and its path must keep both footprints
+            # (+ margin) from the stack's path, so its start spot must as well.
+            return [
+                (self.sim.data.body_xpos[self.sim.model.body_name2id(obj.root_body)][:2],
+                 self.MOVING_TARGET_RADIUS_M + self._moving_object_radius(obj))
+                for obj in self._moving_secondary_objects()
+            ]
         obstacles = [(self.sim.data.body_xpos[bid][:2], 0.03) for bid in self._distractor_body_ids]
         # Only restack's side cube: cube_unstack's cubeC (tower_3_cubes) is part of the moving tower.
-        if self.variation_config.get("stack_3_cubes") and getattr(self, "cubeC_body_id", None) is not None:
+        if self._side_cube() is not None:
             obstacles.append((self.sim.data.body_xpos[self.cubeC_body_id][:2], 0.045))
         return obstacles
+
+    # moving_all_*: the side cube (restack's stack_3_cubes) and the distractors move too, each
+    # on its own carrier, paths clear of the stack's and of each other's. Footprint radii for
+    # that clearance: the stack 3.5 cm (cubeB's half-diagonal, the riding cube is the wider),
+    # a 4 cm side cube 2.8 cm, a distractor cylinder 2 cm.
+    MOVING_TARGET_RADIUS_M = 0.035
+
+    def _moving_all(self) -> bool:
+        cfg = moving_target_config(self.variation_config)
+        return bool(cfg and cfg.get("move_all"))
+
+    def _side_cube(self) -> Any:
+        if self.variation_config.get("stack_3_cubes") and getattr(self, "cubeC", None) is not None:
+            return self.cubeC
+        return None
+
+    def _moving_secondary_objects(self) -> list[Any]:
+        side = self._side_cube()
+        return ([side] if side is not None else []) + list(getattr(self, "distractor_objects", []) or [])
+
+    def _moving_object_radius(self, obj: Any) -> float:
+        return 0.028 if obj is not None and obj is self._side_cube() else 0.02
+
+    def _moving_secondary_obstacles(self, name: str) -> list[tuple[Any, float]]:
+        # The other secondaries' start spots (the mixin only keeps a path clear of EARLIER
+        # movers' paths; a later mover's start must not be run over either).
+        objects = self._moving_secondary_objects()
+        own = next(o for o in objects if o.name == name)
+        return [
+            (self.sim.data.body_xpos[self.sim.model.body_name2id(o.root_body)][:2],
+             self._moving_object_radius(own) + self._moving_object_radius(o))
+            for o in objects
+            if o is not own
+        ]
 
     def _apply_object_position_bias(self) -> None:
         pos_cfg = self.variation_config.get("object_position_bias")

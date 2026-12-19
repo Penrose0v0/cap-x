@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from capx.envs.simulators.variant_latency import charge_llm_latency, latency_summary
 from capx.envs.configs.instantiate import instantiate
 from capx.envs.tasks.base import CodeExecutionEnvBase
 
@@ -644,6 +645,14 @@ def _handle_multi_turn_step(
 # Core single-trial execution
 # ---------------------------------------------------------------------------
 
+def _charge_llm_time(env: CodeExecutionEnvBase, wall_s: float, what: str) -> None:
+    """latency_* presets: let the model's thinking time pass in the simulation (no-op
+    without one). Printed outside the exec'd code, so the model never sees it."""
+    charged = charge_llm_latency(env, wall_s)
+    if charged > 0.0:
+        print(f"[latency] {what}: {wall_s:.1f} s wall, {charged:.1f} s simulated")
+
+
 def _run_single_trial(
     env: CodeExecutionEnvBase,
     trial: int,
@@ -719,6 +728,9 @@ def _run_single_trial(
         )
 
     # --- 2. Capture initial visual feedback ---
+    # latency_* presets (variant_latency.py): the time from here to the first code (visual
+    # feedback queries included) passes in the simulation before that code runs.
+    llm_wall_start = time.time()
     visual_feedback_imgs, visual_feedback_base64_history, task_description = (
         _capture_initial_visual_feedback(env, obs, config, args, visual_differencing_args)
     )
@@ -744,6 +756,7 @@ def _run_single_trial(
         ensemble_data = None
     else:
         raw_code, reasoning, ensemble_data = _query_initial_code(args, config, obs)
+    _charge_llm_time(env, time.time() - llm_wall_start, "initial code")
 
     # Initialize partial artifacts for timeout recovery
     if partial_artifacts is not None:
@@ -842,6 +855,7 @@ def _run_single_trial(
                         frame_start, frame_end,
                     )
 
+            llm_wall_start = time.time()
             decision, new_code, mt_reasoning, mt_ensemble, decision_prompt = _handle_multi_turn_step(
                 env, obs, args, config, visual_differencing_args,
                 multi_turn_prompt, code_blocks, code_block_idx, info_step,
@@ -851,6 +865,9 @@ def _run_single_trial(
                 wrist_turn_frames=wrist_turn_frames,
                 wrist_base64_history=wrist_base64_history,
             )
+            if decision == "regenerate":
+                # A FINISH ends the episode as it stands; only time before new code is charged.
+                _charge_llm_time(env, time.time() - llm_wall_start, f"multi-turn decision {code_block_idx}")
 
             if mt_ensemble is not None:
                 mt_ensemble["regeneration"] = num_regenerations + 1
@@ -981,6 +998,12 @@ def _run_single_trial(
         except Exception as exc:
             print(f"[SkillLibrary] Skill extraction failed: {exc}")
 
+    lat = latency_summary(env)
+    if lat["llm_calls"] or lat["perception_calls"]:
+        print(
+            f"[latency] trial {trial}: llm {lat['llm_s']:.1f} s over {int(lat['llm_calls'])} queries, "
+            f"perception {lat['perception_s']:.1f} s over {int(lat['perception_calls'])} calls"
+        )
     print(f"Trial {trial} took {time.time() - trial_start_time:.2f} seconds")
 
     gc.collect()

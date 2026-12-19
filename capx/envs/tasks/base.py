@@ -12,6 +12,7 @@ from gymnasium import Env, spaces
 from capx.envs.base import BaseEnv, ObsType, get_env
 from capx.envs.configs.instantiate import instantiate as cfg_instantiate
 from capx.envs.configs.loader import DictLoader
+from capx.envs.simulators.variant_latency import restore_step_budget, wrap_api_function
 from capx.integrations.base_api import ApiBase, get_api
 
 
@@ -159,7 +160,7 @@ class CodeExecutionEnvBase(Env):
         # Ensure API helper functions remain bound/current
         for api in self._apis.values():
             for fn_name, fn in api.functions().items():
-                self._exec_globals[fn_name] = fn
+                self._exec_globals[fn_name] = wrap_api_function(self.low_level_env, fn_name, fn)
 
         stdout_buffer = io.StringIO()
         tee_out = Tee(sys.stdout, stdout_buffer)
@@ -201,7 +202,8 @@ class CodeExecutionEnvBase(Env):
         # Bind helper functions from APIs into the global namespace for convenience
         for api in self._apis.values():
             for fn_name, fn in api.functions().items():
-                g[fn_name] = fn
+                # latency_* presets: perception calls cost simulated time (variant_latency.py).
+                g[fn_name] = wrap_api_function(self.low_level_env, fn_name, fn)
         self._exec_globals = g
 
     def _build_low_level(
@@ -258,6 +260,8 @@ class CodeExecutionEnvBase(Env):
             if hasattr(api, "cfg"):
                 api.cfg = None
         obs, info = self.low_level_env.reset(seed=seed, options=options)
+        self.low_level_env._latency_log = []  # latency_* charges of this episode
+        restore_step_budget(self.low_level_env)
         obs.update(self._get_observation())
         # Reinitialize globals for a fresh episode and prime INPUTS with the reset observation
         self._init_exec_globals()

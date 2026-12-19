@@ -308,8 +308,11 @@ def observe_motion(
     for k in range(max_samples):
         if k > 0:
             wait()
+        # The clock is read BEFORE perceiving: the image is taken at the start of the call, and
+        # under a latency_* preset the perception calls themselves advance the simulation.
+        t_obs = float(now())
         position, last = perceive(k)
-        samples.append((float(now()), np.asarray(position, dtype=np.float64)))
+        samples.append((t_obs, np.asarray(position, dtype=np.float64)))
         model = MotionModel(samples, span_m=span_m)
         if record is not None:
             record("motion_sample", k=k, t=samples[-1][0], position=samples[-1][1], speed=model.speed,

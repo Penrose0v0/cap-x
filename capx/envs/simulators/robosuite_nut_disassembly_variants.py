@@ -10,14 +10,22 @@ compound_hard, camera orbits, action_noise_* / action_bias_*) carries over. What
     SQUARE_HANDLE_YAWS_DEG); the wrapper's 100 settle steps let it come to rest.
     `object_position_shift` moves the peg (with the nut on it) instead of the nut's drop
     zone, by the same biased offset.
+  - moving_all_slow / moving_all_fast (variant_dynamic.py, cfg `move_all`): both pegs slide
+    back and forth (each on its own straight 20 cm path, x/y slide joints driven every
+    substep, peg-table contact excluded) and push the seated nut along; a distractor nut on
+    the table rides its own hidden carrier. There is no target carrier: the seated nut
+    moves only because its peg does. The paths are drawn after the nut is seated (on the
+    shifted peg), within reach of the robot (NutAssemblyVariants._peg_reach_walls).
   - Success, for every scored nut (both nuts under `both_nuts`): off its peg (no contact,
-    centre at least `MIN_PEG_DISTANCE_M` from the peg axis), resting on the table (in contact
+    centre at least `MIN_PEG_DISTANCE_M` from the peg axis; under moving_all_* at least
+    `MIN_PEG_PATH_DISTANCE_M` from every point of EITHER peg's path, so no peg can sweep
+    into it later, and touching neither peg), resting on the table (in contact
     with it, centre within `RESTING_SLACK_M` of a flat nut's height), flat (tilt at most
     `MAX_TILT_DEG`), not grasped, touching no robot geom and not the other nut, gripper at
     least `MIN_GRIPPER_DISTANCE_M` away, never dropped from more than `MAX_DROP_M` and never
     sliding faster than `MAX_FREE_SPEED_MPS` while free of the robot (both tracked at every
     physics step). A distractor nut must stay within `DISTRACTOR_MAX_DRIFT_M` of where it
-    settled.
+    settled (under moving_all_*: of where its carrier has taken it).
   - Reward: 1.0 on success; otherwise 0.5 x the mean over scored nuts of three stages
     (off the peg; plus resting flat on the table; plus released and the gripper away) / 3.
 """
@@ -35,7 +43,8 @@ from capx.envs.simulators.robosuite_nut_assembly_variants import (
     FrankaRobosuiteNutAssemblyVariantsLowLevel,
     NutAssemblyVariants,
 )
-from capx.envs.simulators.variant_dynamic import is_moving_target_preset
+from capx.envs.simulators.robosuite_nut_assembly_variants import PEG_BODY_NAMES
+from capx.envs.simulators.variant_dynamic import MOVING_TARGET_KEY, _segment_point_distance, is_moving_target_preset
 
 NUT_HALF_THICKNESS_M = 0.01
 # Centre of a flat nut resting on the table is table + 0.010; 5 mm slack for contact
@@ -45,6 +54,14 @@ MAX_TILT_DEG = 10.0
 # Peg axis to nut centre. The square ring's outer half-side is 4.4 cm (corner 6.2 cm), the
 # peg's half-side 1.6 cm: 10 cm leaves a visible gap whichever way the nut lies.
 MIN_PEG_DISTANCE_M = 0.10
+# moving_all_*: nut centre to the nearest point of each peg's swept path. The nut reaches
+# 7.9 cm from its centre (handle tip) and the peg 2.3 cm, so 12 cm keeps a sweeping peg
+# clear of a nut lying there at any yaw.
+MIN_PEG_PATH_DISTANCE_M = 0.12
+# Footprint of a peg carrying a seated nut, for keeping the two pegs' paths apart: the ring's
+# corner reaches 6.2 cm from the axis, and the handle (pointing towards the robot, within
+# 20 deg for the square nut, 45 deg for the round one) at most 5.6 cm sideways.
+SEATED_NUT_FOOTPRINT_RADIUS_M = 0.065
 # Gripper site to nut centre. nut_assembly's own success needs r_reach < 0.6, i.e. > 6.9 cm;
 # 8 cm puts the open fingers clearly off the handle (5.4 cm from the centre).
 MIN_GRIPPER_DISTANCE_M = 0.08
@@ -78,10 +95,13 @@ PROMPT_PARAPHRASE_TEMPLATES = [
 ]
 
 # Same preset table as nut_assembly; `both_nuts` (both nuts start on their pegs, both must
-# come off) is this task's difficulty preset too. The moving_target_* presets are dropped:
-# the nut starts seated on a fixed peg and cannot slide.
+# come off) is this task's difficulty preset too. The moving_target_* presets are dropped
+# (the nut starts seated on its peg: a carrier under it alone would drag it against the
+# peg); the moving_all_* presets stay: the pegs move and push the seated nut along.
 VARIATIONS: dict[str, dict[str, Any]] = {
-    name: cfg for name, cfg in _ASSEMBLY_VARIATIONS.items() if not is_moving_target_preset(name)
+    name: cfg
+    for name, cfg in _ASSEMBLY_VARIATIONS.items()
+    if not is_moving_target_preset(name) or cfg[MOVING_TARGET_KEY].get("move_all")
 }
 
 
@@ -99,6 +119,7 @@ class NutDisassemblyVariants(NutAssemblyVariants):
         self._tracking = False
         self._track: dict[str, dict[str, Any]] = {}
         self._distractor_start: dict[str, np.ndarray] = {}
+        self._seating = False
         super().__init__(variation=variation, variation_overrides=variation_overrides, **kwargs)
 
     # ----------------------- Scene / reset -----------------------
@@ -115,6 +136,45 @@ class NutDisassemblyVariants(NutAssemblyVariants):
 
     def _peg_body_id(self, nut: Any) -> int:
         return self.peg1_body_id if nut.name == "SquareNut" else self.peg2_body_id
+
+    # ----------------------- moving_all_* (variant_dynamic.py) -----------------------
+
+    def _moving_target_object(self) -> Any:
+        # No target carrier: the seated nut moves with its peg.
+        return None
+
+    def _moving_secondary_objects(self) -> list[Any]:
+        # Only a distractor nut lies free on the table; a scored nut sits on its peg.
+        scored = {nut.name for nut in self.scored_nuts}
+        return [obj for obj in super()._moving_secondary_objects() if obj.name not in scored]
+
+    def _moving_object_radius(self, obj: Any) -> float:
+        # A peg carrying a scored nut sweeps the nut's footprint along.
+        if isinstance(obj, str):
+            scored_pegs = {PEG_BODY_NAMES[0] if nut.name == "SquareNut" else PEG_BODY_NAMES[1] for nut in self.scored_nuts}
+            if obj in scored_pegs:
+                return SEATED_NUT_FOOTPRINT_RADIUS_M
+        return super()._moving_object_radius(obj)
+
+    def _reset_moving_carriers(self) -> None:
+        # Deferred while NutAssemblyVariants' reset runs: the paths start from where the pegs
+        # are after _shift_peg, see _reset_internal.
+        if not self._seating:
+            super()._reset_moving_carriers()
+
+    def peg_paths(self) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+        """Peg body id -> world-xy end points of its swept path (moving_all_* only)."""
+        paths = {}
+        for carrier, ref, kind in getattr(self, "_moving_secondaries", []):
+            if kind == "body" and carrier.segment is not None:
+                paths[self.sim.model.body_name2id(ref)] = carrier.segment
+        return paths
+
+    def _carrier_of(self, nut: Any) -> Any:
+        for carrier, ref, kind in getattr(self, "_moving_secondaries", []):
+            if kind == "object" and ref.name == nut.name:
+                return carrier
+        return None
 
     def _setup_references(self) -> None:
         super()._setup_references()
@@ -159,7 +219,16 @@ class NutDisassemblyVariants(NutAssemblyVariants):
         return math.radians(yaw)
 
     def _reset_internal(self) -> None:
-        super()._reset_internal()
+        self._seating = True
+        try:
+            super()._reset_internal()
+        finally:
+            self._seating = False
+        # Moving pegs start at their MJCF (or shifted) spot: zero their slide joints.
+        for carrier in self.moving_secondaries:
+            if carrier._qpos_addr is not None:
+                for addr in carrier._qpos_addr:
+                    self.sim.data.qpos[addr] = 0.0
         self._shift_peg()
         self.sim.forward()
         table_z = float(self.table_offset[2])
@@ -173,6 +242,7 @@ class NutDisassemblyVariants(NutAssemblyVariants):
             addr = self._nut_qvel_addr[nut.name]
             self.sim.data.qvel[addr : addr + 6] = 0.0
         self.sim.forward()
+        self._reset_moving_carriers()
         # The wrapper starts tracking once its settle steps are done.
         self._tracking = False
         self._track = {}
@@ -196,7 +266,7 @@ class NutDisassemblyVariants(NutAssemblyVariants):
         if self.variation_config.get("distractor_classes"):
             for nut in self.nuts:
                 if nut.name not in scored:
-                    self._distractor_start[nut.name] = self._nut_pos(nut)[:2].copy()
+                    self._distractor_start[nut.name] = self._nut_pos(nut)[:2] - self._carrier_offset(nut)
         self._tracking = True
 
     def _pre_action(self, action, policy_step=False):
@@ -222,6 +292,13 @@ class NutDisassemblyVariants(NutAssemblyVariants):
                 record["max_free_speed_mps"] = max(record["max_free_speed_mps"], speed)
 
     # ----------------------- Success / reward -----------------------
+
+    def _carrier_offset(self, nut: Any) -> np.ndarray:
+        """Current displacement of the carrier under `nut` (zero without one)."""
+        carrier = self._carrier_of(nut)
+        if carrier is None:
+            return np.zeros(2)
+        return carrier.displacement(carrier.elapsed(self.sim))[0]
 
     def _nut_pos(self, nut: Any) -> np.ndarray:
         return np.array(self.sim.data.body_xpos[self.obj_body_id[nut.name]], dtype=np.float64)
@@ -252,8 +329,17 @@ class NutDisassemblyVariants(NutAssemblyVariants):
         eef = np.array(self.sim.data.site_xpos[self.robots[0].eef_site_id["right"]])
         record = self._track.get(nut.name, {})
         height = float(pos[2]) - float(self.table_offset[2])
+        paths = self.peg_paths()
+        if paths:
+            # Moving pegs: distance to the nearest point any peg will sweep through.
+            peg_distance = min(_segment_point_distance(a, b, pos[:2]) for a, b in paths.values())
+            required = MIN_PEG_PATH_DISTANCE_M
+        else:
+            peg_distance = float(np.linalg.norm(pos[:2] - peg_xy))
+            required = MIN_PEG_DISTANCE_M
         return {
-            "peg_distance_m": float(np.linalg.norm(pos[:2] - peg_xy)),
+            "peg_distance_m": float(peg_distance),
+            "peg_distance_required_m": required,
             "touching_peg": bool({self.peg1_body_id, self.peg2_body_id} & bodies),
             "touching_table": self.table_body_id in bodies,
             "height_m": height,
@@ -268,7 +354,7 @@ class NutDisassemblyVariants(NutAssemblyVariants):
 
     @staticmethod
     def _stages(s: dict[str, Any]) -> tuple[bool, bool, bool]:
-        off_peg = s["peg_distance_m"] >= MIN_PEG_DISTANCE_M and not s["touching_peg"]
+        off_peg = s["peg_distance_m"] >= s.get("peg_distance_required_m", MIN_PEG_DISTANCE_M) and not s["touching_peg"]
         on_table = (
             off_peg
             and s["touching_table"]
@@ -287,7 +373,7 @@ class NutDisassemblyVariants(NutAssemblyVariants):
     def disassembly_status(self) -> dict[str, Any]:
         nuts = {nut.name: self.nut_status(nut) for nut in self.scored_nuts}
         drift = {
-            nut.name: float(np.linalg.norm(self._nut_pos(nut)[:2] - self._distractor_start[nut.name]))
+            nut.name: float(np.linalg.norm(self._nut_pos(nut)[:2] - self._carrier_offset(nut) - self._distractor_start[nut.name]))
             for nut in self.nuts
             if nut.name in self._distractor_start
         }

@@ -34,7 +34,8 @@ from robosuite.utils.placement_samplers import UniformRandomSampler
 from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv, reseed_robosuite
 from capx.envs.simulators.variant_camera import CAMERA_ORBIT_PRESETS
 from capx.envs.simulators.variant_action_noise import ACTION_NOISE_PRESETS
-from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin
+from capx.envs.simulators.variant_latency import LATENCY_PRESETS
+from capx.envs.simulators.variant_dynamic import MOVING_TARGET_PRESETS, MovingTargetMixin, moving_target_config
 from capx.envs.simulators.variants_common import VariantMixin
 
 # Object classes usable as a visually-similar swap for the lift cube, or as task-irrelevant
@@ -95,6 +96,8 @@ VARIATIONS.update(ACTION_NOISE_PRESETS)
 # carrier at 0.03 / 0.06 m/s. Composable with the presets above; a difficulty knob like
 # lift_higher, not a perception perturbation.
 VARIATIONS.update(MOVING_TARGET_PRESETS)
+# latency_* (variant_latency.py): LLM and perception time advance the simulation.
+VARIATIONS.update(LATENCY_PRESETS)
 
 
 class LiftVariants(MovingTargetMixin, VariantMixin, Lift):
@@ -271,10 +274,15 @@ class LiftVariants(MovingTargetMixin, VariantMixin, Lift):
         # the cube under ensure_valid_placement (this reliably raised RandomizationError in
         # testing). So the distractor gets its own sampler in a region just past the cube's,
         # still on the tabletop and near the lift target rather than sharing its exact bin.
+        # moving_all_*: the distractor moves too, and its path has to keep 7 cm (both
+        # footprints + the carrier margin) from the cube's, which a start spot 2-11 cm from the
+        # cube often cannot (the two brushed in testing): start it 10-13 cm out instead.
+        cfg = moving_target_config(self.variation_config)
+        x_range = [0.10, 0.13] if cfg and cfg.get("move_all") else [0.05, 0.08]
         self._distractor_sampler = UniformRandomSampler(
             name="DistractorSampler",
             mujoco_objects=self.distractor_objects,
-            x_range=[0.05, 0.08],
+            x_range=x_range,
             y_range=[-0.03, 0.03],
             rotation=None,
             ensure_object_boundary_in_range=False,
@@ -287,8 +295,17 @@ class LiftVariants(MovingTargetMixin, VariantMixin, Lift):
     # ----------------------- Sim references / reset -----------------------
 
     def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
-        # A distractor cylinder (radius 2 cm) must not be run over by the moving cube.
-        return [(self.sim.data.body_xpos[bid][:2], 0.03) for bid in self._distractor_body_ids]
+        # A distractor cylinder (radius 2 cm) must not be run over by the moving cube. Under
+        # moving_all_* the distractor moves too (default secondary of the mixin) and its path
+        # must keep the cube's footprint + its own from the cube's path, so its start spot must.
+        radius = 0.03
+        cfg = moving_target_config(self.variation_config)
+        if cfg and cfg.get("move_all"):
+            radius = self.MOVING_TARGET_RADIUS_M + self._moving_object_radius(None)
+        return [(self.sim.data.body_xpos[bid][:2], radius) for bid in self._distractor_body_ids]
+
+    def _moving_object_radius(self, obj: Any) -> float:
+        return 0.02  # moving_all_*: the only secondaries are the 2 cm distractor cylinders
 
     def _reset_variant_extras(self) -> None:
         if not self.deterministic_reset and self._distractor_sampler is not None:

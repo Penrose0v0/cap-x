@@ -59,6 +59,12 @@ MOVING_TARGET_KEY = "moving_target"
 MOVING_TARGET_PRESETS: dict[str, dict[str, Any]] = {
     "moving_target_slow": {MOVING_TARGET_KEY: {"speed_mps": 0.03}},
     "moving_target_fast": {MOVING_TARGET_KEY: {"speed_mps": 0.06}},
+    # Everything that rests on the table moves, each object on its own carrier with its own
+    # random direction and phase (the task's target, plus whatever the env lists in
+    # `_moving_secondary_objects` / `_moving_secondary_bodies`: a base cube, the pegs, the
+    # distractors). Same speed for all.
+    "moving_all_slow": {MOVING_TARGET_KEY: {"speed_mps": 0.03, "move_all": True}},
+    "moving_all_fast": {MOVING_TARGET_KEY: {"speed_mps": 0.06, "move_all": True}},
 }
 
 MOVING_TARGET_DEFAULTS: dict[str, Any] = {
@@ -74,6 +80,8 @@ MOVING_TARGET_DEFAULTS: dict[str, Any] = {
     # (added to the obstacle's own radius).
     "table_margin_m": 0.08,
     "obstacle_margin_m": 0.02,
+    # moving_all_*: also move the env's secondary objects / bodies.
+    "move_all": False,
 }
 
 CARRIER_CONTACT_BIT = 2
@@ -128,6 +136,25 @@ def _segment_point_distance(a: np.ndarray, b: np.ndarray, p: np.ndarray) -> floa
     return float(np.linalg.norm(p - (a + t * ab)))
 
 
+def _segments_intersect(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> bool:
+    def cross(o: np.ndarray, p: np.ndarray, q: np.ndarray) -> float:
+        return float((p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]))
+
+    d1, d2, d3, d4 = cross(c, d, a), cross(c, d, b), cross(a, b, c), cross(a, b, d)
+    return (d1 * d2 < 0.0) and (d3 * d4 < 0.0)
+
+
+def _segment_segment_distance(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> float:
+    if _segments_intersect(a, b, c, d):
+        return 0.0
+    return min(
+        _segment_point_distance(a, b, c),
+        _segment_point_distance(a, b, d),
+        _segment_point_distance(c, d, a),
+        _segment_point_distance(c, d, b),
+    )
+
+
 class MovingTargetCarrier:
     """The hidden slab under one target object and its trajectory. One per moving object.
 
@@ -137,9 +164,21 @@ class MovingTargetCarrier:
     physics substep).
     """
 
-    def __init__(self, cfg: dict[str, Any], name: str = "moving_target_carrier") -> None:
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        name: str = "moving_target_carrier",
+        contact_bit: int = CARRIER_CONTACT_BIT,
+        radius_m: float = 0.0,
+    ) -> None:
         self.cfg = cfg
         self.name = name
+        # Each carrier of a scene gets its own contact bit, so two slabs never touch each other
+        # and an object only rides on its own slab.
+        self.contact_bit = int(contact_bit)
+        # Footprint radius of what this carrier moves, for keeping other movers' paths clear.
+        self.radius_m = float(radius_m)
+        self.segment: tuple[np.ndarray, np.ndarray] | None = None
         self.speed = float(cfg["speed_mps"])
         self.amplitude = float(cfg["amplitude_m"])
         if cfg.get("trajectory", "linear") != "linear":
@@ -153,21 +192,22 @@ class MovingTargetCarrier:
 
     # ----------------------- model building -----------------------
 
-    def install(self, worldbody: Any, target: Any, table_top_z: float) -> None:
+    def install(self, worldbody: Any, target: Any, table_top_z: float, center_xy: Any = (0.0, 0.0)) -> None:
         """Append the slab to `worldbody` (an MJCF element) under `target` (a robosuite
-        MujocoObject) and let the target's collision geoms touch it."""
-        bit = str(CARRIER_CONTACT_BIT)
+        MujocoObject) and let the target's collision geoms touch it. The slab body sits at
+        the table centre `center_xy`; the slide joints are relative to it."""
+        bit = str(self.contact_bit)
         for geom_name in target.contact_geoms:
             geom = find_elements(target.get_obj(), tags="geom", attribs={"name": geom_name})
             if geom is None:
                 continue
-            conaffinity = int(geom.get("conaffinity", "1")) | CARRIER_CONTACT_BIT
+            conaffinity = int(geom.get("conaffinity", "1")) | self.contact_bit
             geom.set("conaffinity", str(conaffinity))
 
         half = float(self.cfg["carrier_half_size_m"])
         body = new_body(
             name=self.name,
-            pos=[0.0, 0.0, table_top_z + CARRIER_CLEARANCE_M - CARRIER_HALF_THICKNESS_M],
+            pos=[float(center_xy[0]), float(center_xy[1]), table_top_z + CARRIER_CLEARANCE_M - CARRIER_HALF_THICKNESS_M],
         )
         body.append(new_joint(name=f"{self.name}_x", type="slide", axis="1 0 0", damping="0", armature="0"))
         body.append(new_joint(name=f"{self.name}_y", type="slide", axis="0 1 0", damping="0", armature="0"))
@@ -188,6 +228,15 @@ class MovingTargetCarrier:
         )
         worldbody.append(body)
 
+    def install_on_body(self, body: Any) -> None:
+        """Drive an existing fixed body (a peg, an arena fixture) instead of a slab: give it x/y
+        slide joints, so its pose is written kinematically like the slab's. The body keeps its
+        own geoms and contacts; qpos 0 is its MJCF position. No z joint, so gravity cannot move
+        it; whatever rests on or around it is pushed by its contacts."""
+        self.body_name = body.get("name")
+        body.append(new_joint(name=f"{self.name}_x", type="slide", axis="1 0 0", damping="0", armature="0"))
+        body.append(new_joint(name=f"{self.name}_y", type="slide", axis="0 1 0", damping="0", armature="0"))
+
     def setup_references(self, sim: Any) -> None:
         self._qpos_addr = (
             sim.model.get_joint_qpos_addr(f"{self.name}_x"),
@@ -197,7 +246,8 @@ class MovingTargetCarrier:
             sim.model.get_joint_qvel_addr(f"{self.name}_x"),
             sim.model.get_joint_qvel_addr(f"{self.name}_y"),
         )
-        self.body_id = sim.model.body_name2id(self.name)
+        # The slab's body, or the driven body for `install_on_body`.
+        self.body_id = sim.model.body_name2id(getattr(self, "body_name", None) or self.name)
 
     # ----------------------- episode -----------------------
 
@@ -211,8 +261,14 @@ class MovingTargetCarrier:
         (negative = violated)."""
         edge = self.table_half_xy - float(self.cfg["table_margin_m"])
         margins = [float(np.min(edge - np.abs(np.stack([a, b]) - self.table_center_xy)))]
-        for xy, radius in obstacles:
-            d = _segment_point_distance(a, b, np.asarray(xy, dtype=np.float64)[:2])
+        for obstacle in obstacles:
+            if len(obstacle) == 3:
+                # Another mover's swept segment (end, end, radius): keep the two paths apart.
+                p, q, radius = obstacle
+                d = _segment_segment_distance(a, b, np.asarray(p, dtype=np.float64)[:2], np.asarray(q, dtype=np.float64)[:2])
+            else:
+                xy, radius = obstacle
+                d = _segment_point_distance(a, b, np.asarray(xy, dtype=np.float64)[:2])
             margins.append(d - float(radius) - float(self.cfg["obstacle_margin_m"]))
         return min(margins)
 
@@ -246,6 +302,7 @@ class MovingTargetCarrier:
                 break
         assert best is not None
         self.clearance_m, self.direction, self.phase0 = best
+        self.segment = self.swept_segment(self.start_xy, self.direction, self.phase0)
         self._t0 = None
         assert self._qpos_addr is not None and self._qvel_addr is not None
         for addr in self._qpos_addr:
@@ -281,6 +338,7 @@ class MovingTargetCarrier:
             "amplitude_m": self.amplitude,
             "direction_xy": self.direction.tolist(),
             "start_xy": self.start_xy.tolist(),
+            "name": self.name,
             "clearance_m": float(getattr(self, "clearance_m", 0.0)),
             "elapsed_s": self.elapsed(sim),
             "displacement_xy": offset.tolist(),
@@ -288,7 +346,7 @@ class MovingTargetCarrier:
         }
 
 
-def build_carrier(
+def build_carrier(  # kept for callers outside the mixin; the mixin builds its carriers itself
     variation_config: dict[str, Any], worldbody: Any, target: Any, table_top_z: float
 ) -> MovingTargetCarrier | None:
     """Install a carrier for `target` if the resolved variation asks for one. Call from the
@@ -302,18 +360,37 @@ def build_carrier(
 
 
 class MovingTargetMixin:
-    """The robosuite-side plumbing of one moving target, shared by the `*Variants` envs.
+    """The robosuite-side plumbing of the moving objects, shared by the `*Variants` envs.
 
     Mix in BEFORE VariantMixin (`class XVariants(MovingTargetMixin, VariantMixin, Task)`), so
-    the carrier's reset runs after VariantMixin's whole reset, distractors placed and the
+    the carriers' reset runs after VariantMixin's whole reset, distractors placed and the
     camera moved, and the obstacle positions it reads are this episode's. Set `MOVING_TARGET_ATTR`
-    to the attribute holding the target MujocoObject (or override `_moving_target_object`),
-    call `_install_moving_target()` at the end of `_load_model`, and optionally override
-    `_moving_target_obstacles()` (world xy, radius) for things the sweep must not cross. The
-    hooks below drive the carrier; `moving_target_status()` reports it (None when static).
+    to the attribute holding the target MujocoObject (or override `_moving_target_object`;
+    returning None means no target carrier, only secondaries), call `_install_moving_target()`
+    at the end of `_load_model`, and optionally override `_moving_target_obstacles()` (world
+    xy, radius) for things the target's sweep must not cross.
+
+    moving_all_* presets (cfg `move_all`) also move, each on its own carrier with its own
+    contact bit, direction and phase:
+      - `_moving_secondary_objects()`: MujocoObjects resting on the table (default: the
+        VariantMixin distractors); each gets a hidden slab like the target.
+      - `_moving_secondary_bodies()`: names of fixed MJCF bodies (pegs) that get x/y slide
+        joints and are driven directly.
+    Paths are drawn in order (target first): each later path keeps clear of every earlier
+    one (segment-to-segment, the two footprint radii plus the margin) and of the static
+    obstacles `_moving_secondary_obstacles(name)` lists. `_moving_object_radius(obj_or_name)`
+    gives the footprint radius (default 0.03 m).
     """
 
     MOVING_TARGET_ATTR: str | None = None
+    MOVING_TARGET_RADIUS_M: float = 0.03
+    # Direction draws per mover before keeping the least bad one.
+    _MOVING_TARGET_ATTEMPTS: int = 64
+
+    def _moving_table_half_xy(self) -> np.ndarray:
+        """Half extents of the table top the sweeps must stay on (envs with a narrower arena
+        than `table_full_size`, like two_arm_handover's, override this)."""
+        return np.asarray(self.table_full_size, dtype=np.float64)[:2] / 2.0
 
     def _moving_target_object(self) -> Any:
         if self.MOVING_TARGET_ATTR is None:
@@ -323,14 +400,62 @@ class MovingTargetMixin:
     def _moving_target_obstacles(self) -> list[tuple[Any, float]]:
         return []
 
+    def _moving_secondary_objects(self) -> list[Any]:
+        return list(getattr(self, "distractor_objects", []) or [])
+
+    def _moving_secondary_bodies(self) -> list[str]:
+        return []
+
+    def _moving_secondary_obstacles(self, name: str) -> list[tuple[Any, float]]:
+        return []
+
+    def _moving_object_radius(self, obj: Any) -> float:
+        return 0.03
+
     def _install_moving_target(self) -> None:
-        self._moving_target = build_carrier(
-            self.variation_config, self.model.worldbody, self._moving_target_object(), float(self.table_offset[2])
-        )
+        cfg = moving_target_config(self.variation_config)
+        self._moving_target = None
+        self._moving_secondaries: list[tuple[MovingTargetCarrier, Any, str]] = []
+        if cfg is None:
+            return
+        target = self._moving_target_object()
+        table_z = float(self.table_offset[2])
+        center_xy = np.asarray(self.table_offset, dtype=np.float64)[:2]
+        bit = CARRIER_CONTACT_BIT
+        if target is not None:
+            self._moving_target = MovingTargetCarrier(cfg, radius_m=self.MOVING_TARGET_RADIUS_M, contact_bit=bit)
+            self._moving_target.install(self.model.worldbody, target, table_z, center_xy)
+            bit <<= 1
+        if not cfg.get("move_all"):
+            return
+        for i, obj in enumerate(self._moving_secondary_objects()):
+            carrier = MovingTargetCarrier(
+                cfg, name=f"moving_secondary_carrier{i}", contact_bit=bit, radius_m=self._moving_object_radius(obj)
+            )
+            carrier.install(self.model.worldbody, obj, table_z, center_xy)
+            self._moving_secondaries.append((carrier, obj, "object"))
+            bit <<= 1
+        for name in self._moving_secondary_bodies():
+            body = find_elements(self.model.worldbody, tags="body", attribs={"name": name}, return_first=True)
+            if body is None:
+                raise ValueError(f"moving_all: no body named {name!r} in the model")
+            carrier = MovingTargetCarrier(cfg, name=f"moving_body_{name}", radius_m=self._moving_object_radius(name))
+            carrier.install_on_body(body)
+            self._moving_secondaries.append((carrier, name, "body"))
+        if bit > (1 << 30):
+            raise ValueError("moving_all: too many carriers for the 32 contact bits")
 
     @property
     def moving_target(self) -> MovingTargetCarrier | None:
         return getattr(self, "_moving_target", None)
+
+    @property
+    def moving_secondaries(self) -> list[MovingTargetCarrier]:
+        return [c for c, _, _ in getattr(self, "_moving_secondaries", [])]
+
+    def _all_movers(self) -> list[MovingTargetCarrier]:
+        movers = [self.moving_target] if self.moving_target is not None else []
+        return movers + self.moving_secondaries
 
     def _moving_target_start_xy(self) -> np.ndarray:
         body = self.sim.model.body_name2id(self._moving_target_object().root_body)
@@ -338,33 +463,66 @@ class MovingTargetMixin:
 
     def _setup_references(self) -> None:
         super()._setup_references()
-        if self.moving_target is not None:
-            self.moving_target.setup_references(self.sim)
+        for carrier in self._all_movers():
+            carrier.setup_references(self.sim)
 
     def _reset_internal(self) -> None:
         super()._reset_internal()
+        self._reset_moving_carriers()
+
+    def _reset_moving_carriers(self) -> None:
+        """Draw every mover's path from where its object/body is now. Runs at the end of
+        `_reset_internal`; an env that places things after that (nut_disassembly seats the nut
+        on a shifted peg) overrides this to do nothing and calls it itself afterwards."""
+        movers = self._all_movers()
+        if not movers:
+            return
+        self.sim.forward()
+        table = dict(
+            table_center_xy=np.asarray(self.table_offset, dtype=np.float64)[:2],
+            table_half_xy=self._moving_table_half_xy(),
+            attempts=self._MOVING_TARGET_ATTEMPTS,
+        )
+        segments: list[tuple[np.ndarray, np.ndarray, float]] = []
         if self.moving_target is not None:
-            self.sim.forward()
             self.moving_target.reset(
                 self.sim,
                 self.rng,
                 start_xy=self._moving_target_start_xy(),
                 obstacles=self._moving_target_obstacles(),
-                table_center_xy=np.asarray(self.table_offset, dtype=np.float64)[:2],
-                table_half_xy=np.asarray(self.table_full_size, dtype=np.float64)[:2] / 2.0,
+                **table,
             )
+            segments.append((*self.moving_target.segment, self.moving_target.radius_m))
+        for carrier, ref, kind in getattr(self, "_moving_secondaries", []):
+            if kind == "object":
+                body_id = self.sim.model.body_name2id(ref.root_body)
+                key = ref.name
+            else:
+                body_id = self.sim.model.body_name2id(ref)
+                key = ref
+            start_xy = np.array(self.sim.data.body_xpos[body_id][:2])
+            obstacles = list(self._moving_secondary_obstacles(key))
+            # Earlier movers' paths; the radius is the sum of both footprints.
+            obstacles += [(a, b, r + carrier.radius_m) for a, b, r in segments]
+            carrier.reset(self.sim, self.rng, start_xy=start_xy, obstacles=obstacles, **table)
+            segments.append((*carrier.segment, carrier.radius_m))
+        self.sim.forward()
 
     def _pre_action(self, action, policy_step: bool = False) -> None:
-        # Every physics substep, before sim.step: the carrier's pose/velocity for this instant.
-        if self.moving_target is not None:
-            self.moving_target.drive(self.sim)
+        # Every physics substep, before sim.step: each carrier's pose/velocity for this instant.
+        for carrier in self._all_movers():
+            carrier.drive(self.sim)
         super()._pre_action(action, policy_step)
 
     def moving_target_status(self) -> dict[str, Any] | None:
-        """Direction, speed and current displacement of the moving object; None when static."""
-        if self.moving_target is None:
+        """Direction, speed and current displacement of the moving object(s); None when static.
+        Secondary movers (moving_all_*) are listed under "secondaries"."""
+        if not self._all_movers():
             return None
-        return self.moving_target.status(self.sim)
+        status: dict[str, Any] = dict(self.moving_target.status(self.sim)) if self.moving_target is not None else {}
+        if self.moving_secondaries:
+            status["secondaries"] = [c.status(self.sim) for c in self.moving_secondaries]
+        return status
 
 
 __all__ = [

@@ -118,6 +118,81 @@ near edge of the workspace (base x = 0.28 m), the retry grasped it at t = 35 s a
 estimate took a 8 mm lateral offset from a ring that was only just fully visible; the
 insertion missed and the nut was dropped next to the peg.
 
+## moving_all_slow / moving_all_fast: the pegs move too (2026-12-14)
+
+Under `moving_all_*` the nut moves as under `moving_target_*` and both pegs slide too, each on
+its own straight ~20 cm path, with its own direction and phase, at the same speed. Under
+`both_nuts` the other nut moves on its own carrier too, and so does the distractor under
+`distractor_object`.
+
+Env (`robosuite_nut_assembly_variants.py`):
+
+- `_install_moving_target` now goes through the mixin's install. It keeps the 0.45 m slab
+  (`carrier_half_size_m`) and declares the pegs as secondary bodies
+  (`_moving_secondary_bodies` returns `peg1`, `peg2`). `MovingTargetCarrier.install_on_body`
+  gives each fixed peg body two slide joints, driven through qpos/qvel every substep like
+  the slabs.
+- Peg/table contact. MuJoCo skips contacts between two static bodies, but a peg with slide
+  joints is no longer static, and the pegs are sunk 5 cm into the table. So
+  `_prepare_moving_pegs` adds a `<contact><exclude>` for each peg/table pair. It also sets
+  density 10000 on the pegs' colliding geoms, so that a nut lying against a peg cannot slow
+  it down. The drive is kinematic either way.
+- Paths. Peg footprint 2.3 cm, nut footprint 8 cm. Each path keeps the usual 2 cm margin
+  from every earlier path. Peg paths also stay within `PEG_MAX_REACH_M` = 0.83 m of the
+  robot base. This is enforced by 13 tangent wall segments every 15 deg (`_peg_reach_walls`).
+  For reference, a top-down hand reaches about 0.78 m at table height and 0.81 m at 17 cm,
+  both measured with the PyRoKi IK.
+- The mixin draws the paths one after another. On its own that left a negative
+  `clearance_m` in up to 18 of 30 resets, so under move_all the whole set is redrawn up to
+  30 times (`MOVING_ALL_REDRAWS`) until every clearance is >= 0. With the redraws, 0 of 30
+  resets ended negative in every combination tested.
+- Success needs no change: `_check_success` reads the live peg `body_xpos`, so a nut seated
+  on a moving peg counts (test `test_success_follows_the_moving_peg`).
+- Prompt (`TASK_PROMPT_FIXES["nut_assembly"]`, `_NUT_ALL_EXTRA`): the moving-nut text,
+  then "The pegs are moving too, independently of the nut and of each other … Observe the
+  target peg the same way, and lower the nut over it where the peg will be when the nut
+  comes down onto it …", followed by the generic "other objects may be moving" sentence.
+
+Solver: `heuristics/nut_assembly/solver_s3_movingall.py` (model suffix `movingall`), built on
+`solver_s3_moving.py`:
+
+1. Observation. Every 1.5 s, the nut as before plus the square peg's top centre
+   (`detect_brass_peg`: tall depth band, mean R-B >= 40; the steel round peg is about -7).
+   This goes on until both models have a reversal in the sampled window.
+2. Intercept grasp: unchanged.
+3. Re-observe the peg with the nut in hand. A close_gripper on an already closed gripper
+   serves as a 1.5 s wait. Samples more than 6 cm off the model are dropped.
+4. In-hand estimate, as before, but with points within 4 cm of the predicted peg masked out.
+5. Drop insertion (`drop_on_peg`):
+   - Transfer to a hover above where the peg will be (2 s budget). The handle yaw is chosen
+     so the hand ends nearest the base (`reach_ranked_axes`); without that, far drops ended
+     2-3 cm short.
+   - If a peg reversal falls within ±0.4 s, wait it out.
+   - Descend to 1 cm above the peg top, aiming at the peg position 0.30 s later. The descent
+     is timed with an exponential settling model (`move_duration`: 0.06 + 0.25 ln(err/0.02)
+     s); the old linear model was 0.1-0.13 s off.
+   - At most two short re-aims, each the difference of two back-to-back IK solves, so the
+     arm stays on one branch (`retarget_joints`).
+   - Release (the nut drops about 1 cm over the moving peg), then retract.
+
+Offline results (scratch harness, a fresh env per seed, IK and vision services shared with
+the sweeps):
+
+| preset | n | success | failures |
+|---|---|---|---|
+| moving_all_slow | 10 (seeds 0-9) | 8/10 | seed 5: the drop was 0.776 m from the base, right at the reach limit, and the nut landed 11 cm off. Seed 8: the drop was 0.773 m out and the nut stuck on the peg top (z = 0.108). |
+| moving_all_fast | 11 (seeds 0-10) | 11/11 | |
+
+The plain `moving_target_*` presets still use `solver_s3_moving.py`. When nothing moves,
+`solver_s3_movingall.py` falls back to the static pipeline.
+
+Open issues:
+
+- The peg reach limit (0.83 m) is above the hand's comfortable top-down reach at table height
+  (about 0.78 m). Drops near the far end of a peg path are the remaining failure. Lowering
+  `PEG_MAX_REACH_M` to about 0.78 would trade path variety for reach.
+- The square nut only, as `solver_s3_moving.py`.
+
 ## Known limits / open decisions
 
 - The in-hand lateral/yaw estimate is only trusted when the whole ring is visible; with the

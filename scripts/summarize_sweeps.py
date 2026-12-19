@@ -37,6 +37,10 @@ PRESET_SETS = {
     # Moving-object presets (variant_dynamic.py): cube_lifting, cube_stack, cube_restack, cube_unstack,
     # nut_assembly, two_arm_handover, two_arm_lift.
     "dynamic": ["baseline", "moving_target_slow", "moving_target_fast"],
+    # moving_all_* (every table object moves) and latency_* (thinking / perception cost sim time).
+    "dynamic_all": ["moving_target_slow", "moving_target_fast", "moving_all_slow", "moving_all_fast"]
+                   + [f"{m}+{lat}" for lat in ("latency_fixed", "latency_wallclock")
+                      for m in ("moving_target_slow", "moving_target_fast", "moving_all_slow", "moving_all_fast")],
 }
 
 # Date from which a task's heuristics/<task>/solver_s3.py has had its current content.
