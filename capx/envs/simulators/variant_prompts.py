@@ -292,6 +292,23 @@ def _restack_random_fix(cm_per_s: int) -> list[tuple[str, str]]:
         extra="Both cubes move together until you lift one off; whatever you set down on the table stays where you put it."))]
 
 
+# moving_all_random* (variant_dynamic.py): every object walks at random, each on its own path.
+_STACK_ALL_RANDOM_EXTRA = (
+    "The green cube is moving too, independently of the red cube and in the same unpredictable way"
+    " (its own random path, same speed, within about 10 cm of where it started). Perceive it again"
+    " right before placing, and set the red cube down on the green cube where the green cube is at"
+    " that moment; once the red cube rests on it, the red cube rides along. "
+    "Any other object on the table may be moving too, each along its own path."
+)
+_NUT_ALL_RANDOM_EXTRA = (
+    "The pegs are moving too, independently of the nut and of each other and in the same"
+    " unpredictable way (each on its own random path, same speed, within about 10 cm of where it"
+    " started). Perceive the target peg again right before lowering the nut, and lower the nut over"
+    " it where the peg is at that moment; once the nut is around the peg it moves along with it. "
+    "Any other object on the table may be moving too, each along its own path."
+)
+
+
 # moving_all_* (variant_dynamic.py): everything on the table moves, each object on its own
 # path. Single-object tasks: the moving_target text plus one sentence; cube_stack replaces
 # "The green cube does not move." with the moving base cube. Keyed right after the
@@ -348,6 +365,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "moving_target_random_fast": _random_fix(_STACK_GOAL, "The red cube", 10, "The green cube does not move."),
         "moving_target_slow": _moving_fix(_STACK_GOAL, "The red cube", 3, "The green cube does not move."),
         "moving_target_fast": _moving_fix(_STACK_GOAL, "The red cube", 6, "The green cube does not move."),
+        "moving_all_random": _random_fix(_STACK_GOAL, "The red cube", 6, _STACK_ALL_RANDOM_EXTRA),
+        "moving_all_random_fast": _random_fix(_STACK_GOAL, "The red cube", 10, _STACK_ALL_RANDOM_EXTRA),
         "moving_all_slow": _moving_fix(_STACK_GOAL, "The red cube", 3, _STACK_ALL_EXTRA),
         "moving_all_fast": _moving_fix(_STACK_GOAL, "The red cube", 6, _STACK_ALL_EXTRA),
         "color_shift_mild": _STACK_COLOR_FIX,
@@ -360,6 +379,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "moving_target_random_fast": _restack_random_fix(10),
         "moving_target_slow": _restack_moving_fix(3),
         "moving_target_fast": _restack_moving_fix(6),
+        "moving_all_random": _moving_all_fix(_restack_random_fix(6)),
+        "moving_all_random_fast": _moving_all_fix(_restack_random_fix(10)),
         "moving_all_slow": _moving_all_fix(_restack_moving_fix(3)),
         "moving_all_fast": _moving_all_fix(_restack_moving_fix(6)),
         "color_shift_mild": _RESTACK_COLOR_FIX,
@@ -383,6 +404,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "moving_target_random_fast": _random_fix(_LIFT_GOAL, "The red cube", 10),
         "moving_target_slow": _lift_moving_fix(3),
         "moving_target_fast": _lift_moving_fix(6),
+        "moving_all_random": _moving_all_fix(_random_fix(_LIFT_GOAL, "The red cube", 6)),
+        "moving_all_random_fast": _moving_all_fix(_random_fix(_LIFT_GOAL, "The red cube", 10)),
         "moving_all_slow": _moving_all_fix(_lift_moving_fix(3)),
         "moving_all_fast": _moving_all_fix(_lift_moving_fix(6)),
         "color_shift_mild": _LIFT_COLOR_FIX,
@@ -402,6 +425,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "moving_target_random_fast": _random_fix(_NUT_GOAL, "The brown square nut", 10, "The pegs do not move."),
         "moving_target_slow": _moving_fix(_NUT_GOAL, "The brown square nut", 3, "The pegs do not move."),
         "moving_target_fast": _moving_fix(_NUT_GOAL, "The brown square nut", 6, "The pegs do not move."),
+        "moving_all_random": _random_fix(_NUT_GOAL, "The brown square nut", 6, _NUT_ALL_RANDOM_EXTRA),
+        "moving_all_random_fast": _random_fix(_NUT_GOAL, "The brown square nut", 10, _NUT_ALL_RANDOM_EXTRA),
         "moving_all_slow": _moving_fix(_NUT_GOAL, "The brown square nut", 3, _NUT_ALL_EXTRA),
         "moving_all_fast": _moving_fix(_NUT_GOAL, "The brown square nut", 6, _NUT_ALL_EXTRA),
         "color_shift_mild": _NUT_COLOR_FIX,
@@ -435,6 +460,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "moving_target_random_fast": _random_fix(_HANDOVER_GOAL, "The hammer", 10),
         "moving_target_slow": _moving_fix(_HANDOVER_GOAL, "The hammer", 3),
         "moving_target_fast": _moving_fix(_HANDOVER_GOAL, "The hammer", 6),
+        "moving_all_random": _moving_all_fix(_random_fix(_HANDOVER_GOAL, "The hammer", 6)),
+        "moving_all_random_fast": _moving_all_fix(_random_fix(_HANDOVER_GOAL, "The hammer", 10)),
         "moving_all_slow": _moving_all_fix(_moving_fix(_HANDOVER_GOAL, "The hammer", 3)),
         "moving_all_fast": _moving_all_fix(_moving_fix(_HANDOVER_GOAL, "The hammer", 6)),
         "target_object_swap": _HANDOVER_SHAPE_FIX,
@@ -452,6 +479,8 @@ TASK_PROMPT_FIXES: dict[str, dict[str, list[tuple[str, str]]]] = {
         "moving_target_random_fast": _random_fix(_TWO_ARM_LIFT_GOAL, "The pot", 10),
         "moving_target_slow": _moving_fix(_TWO_ARM_LIFT_GOAL, "The pot", 3),
         "moving_target_fast": _moving_fix(_TWO_ARM_LIFT_GOAL, "The pot", 6),
+        "moving_all_random": _moving_all_fix(_random_fix(_TWO_ARM_LIFT_GOAL, "The pot", 6)),
+        "moving_all_random_fast": _moving_all_fix(_random_fix(_TWO_ARM_LIFT_GOAL, "The pot", 10)),
         "moving_all_slow": _moving_all_fix(_moving_fix(_TWO_ARM_LIFT_GOAL, "The pot", 3)),
         "moving_all_fast": _moving_all_fix(_moving_fix(_TWO_ARM_LIFT_GOAL, "The pot", 6)),
     },

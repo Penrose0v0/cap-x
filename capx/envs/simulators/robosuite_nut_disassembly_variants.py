@@ -97,11 +97,14 @@ PROMPT_PARAPHRASE_TEMPLATES = [
 # Same preset table as nut_assembly; `both_nuts` (both nuts start on their pegs, both must
 # come off) is this task's difficulty preset too. The moving_target_* presets are dropped
 # (the nut starts seated on its peg: a carrier under it alone would drag it against the
-# peg); the moving_all_* presets stay: the pegs move and push the seated nut along.
+# peg); the moving_all_* presets stay: the pegs move and push the seated nut along. The
+# random-walk moving_all_random* presets are dropped too: this task's nut placement keeps clear
+# of each peg's straight swept path, which a random walk does not have.
 VARIATIONS: dict[str, dict[str, Any]] = {
     name: cfg
     for name, cfg in _ASSEMBLY_VARIATIONS.items()
-    if not is_moving_target_preset(name) or cfg[MOVING_TARGET_KEY].get("move_all")
+    if not is_moving_target_preset(name)
+    or (cfg[MOVING_TARGET_KEY].get("move_all") and cfg[MOVING_TARGET_KEY].get("trajectory", "linear") == "linear")
 }
 
 

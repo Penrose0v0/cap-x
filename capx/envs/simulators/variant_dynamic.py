@@ -29,7 +29,8 @@ the sim clock (`sim.data.time`), so motion only happens while the simulation ste
 perception calls and LLM turns, which do not step the simulation, do not move the object. A
 latency model (charging perception calls sim steps) is deliberately not part of this preset.
 
-Trajectory (`trajectory: "random"`, presets `moving_target_random` / `moving_target_random_fast`):
+Trajectory (`trajectory: "random"`, presets `moving_target_random` / `moving_target_random_fast`,
+and with every mover walking `moving_all_random` / `moving_all_random_fast`):
 a random walk instead of a straight line. The path is a chain of straight legs at constant
 speed; each leg lasts U(`turn_min_s`, `turn_max_s`) seconds of sim time (capped so a leg is no longer
 than `amplitude_m`: 0.5-1.0 s at 10 cm/s) and takes a fresh random
@@ -78,6 +79,10 @@ MOVING_TARGET_PRESETS: dict[str, dict[str, Any]] = {
     # Random walk (see the module docstring): a new random heading every 0.5-1.5 s.
     "moving_target_random": {MOVING_TARGET_KEY: {"speed_mps": 0.06, "trajectory": "random"}},
     "moving_target_random_fast": {MOVING_TARGET_KEY: {"speed_mps": 0.10, "trajectory": "random"}},
+    # Random walk for every mover (moving_all_* + trajectory "random"); paths are kept apart in
+    # time (no two movers at the same spot at the same moment), not as swept regions.
+    "moving_all_random": {MOVING_TARGET_KEY: {"speed_mps": 0.06, "trajectory": "random", "move_all": True}},
+    "moving_all_random_fast": {MOVING_TARGET_KEY: {"speed_mps": 0.10, "trajectory": "random", "move_all": True}},
 }
 
 MOVING_TARGET_DEFAULTS: dict[str, Any] = {
@@ -165,10 +170,11 @@ def random_walk_legs(
     tries: int = 32,
 ) -> list[tuple[float, np.ndarray, np.ndarray]]:
     """Legs (start time s, start displacement xy, velocity xy) of a random walk from the origin.
-    Each leg lasts U(*turn_s) s, capped at radius / speed, at `speed` along a random heading; a heading is accepted if the
-    leg ends within `radius` of the origin and `clearance(a, b)` (margin of the displacement
-    segment a-b to the table edge and obstacles; negative = violated) is non-negative,
-    otherwise the best of `tries` headings is kept."""
+    Each leg lasts U(*turn_s) s, capped at radius / speed, at `speed` along a random heading; a
+    heading is accepted if the leg ends within `radius` of the origin and `clearance(a, b, t0, t1)`
+    (margin of the displacement segment a-b, travelled from time t0 to t1, to the table edge,
+    the obstacles and the other movers; negative = violated) is non-negative, otherwise the best
+    of `tries` headings is kept."""
     legs: list[tuple[float, np.ndarray, np.ndarray]] = []
     t, p = 0.0, np.zeros(2)
     while t < horizon_s:
@@ -180,7 +186,7 @@ def random_walk_legs(
             angle = float(rng.uniform(0.0, 2.0 * np.pi))
             v = speed * np.array([np.cos(angle), np.sin(angle)])
             q = p + v * duration
-            margin = min(radius - float(np.linalg.norm(q)), float(clearance(p, q)))
+            margin = min(radius - float(np.linalg.norm(q)), float(clearance(p, q, t, t + duration)))
             if best is None or margin > best[0]:
                 best = (margin, v)
             if margin >= 0.0:
@@ -357,8 +363,13 @@ class MovingTargetCarrier:
         attempts: int = 64,
         table_center_xy: Any = (0.0, 0.0),
         table_half_xy: Any = (TABLE_HALF_SIZE_M, TABLE_HALF_SIZE_M),
+        movers: Sequence["MovingTargetCarrier"] = (),
     ) -> None:
-        """Draw this episode's direction and start phase (rejecting sweeps that leave the
+        """`movers` (trajectory "random" only): carriers whose random walk is already drawn; this
+        one's walk keeps `radius_m + mover.radius_m` (+ obstacle margin) from each of them at
+        every moment.
+
+        Draw this episode's direction and start phase (rejecting sweeps that leave the
         table or cross an obstacle; after `attempts` draws the best one is kept), park the
         slab at the origin. The clock starts at the first `drive` call, so settling steps that
         bypass `_pre_action` do not eat into the trajectory."""
@@ -386,7 +397,10 @@ class MovingTargetCarrier:
                 radius=self.amplitude,
                 turn_s=(float(self.cfg["turn_min_s"]), float(self.cfg["turn_max_s"])),
                 horizon_s=float(self.cfg["horizon_s"]),
-                clearance=lambda a, b: self._clearance(self.start_xy + a, self.start_xy + b, obstacles),
+                clearance=lambda a, b, t0, t1: min(
+                    self._clearance(self.start_xy + a, self.start_xy + b, obstacles),
+                    self._mover_clearance(a, b, t0, t1, movers),
+                ),
             )
             self._leg_starts = np.array([leg[0] for leg in self._legs])
         self._t0 = None
@@ -395,6 +409,31 @@ class MovingTargetCarrier:
             sim.data.qpos[addr] = 0.0
         for addr in self._qvel_addr:
             sim.data.qvel[addr] = 0.0
+
+    def _mover_clearance(
+        self, a: np.ndarray, b: np.ndarray, t0: float, t1: float, movers: Sequence["MovingTargetCarrier"]
+    ) -> float:
+        """Smallest margin between this leg (displacement a -> b over [t0, t1]) and every mover in
+        `movers` at the same moments, sampled every 25 ms (at 10 cm/s two movers close by at
+        most 5 mm between samples)."""
+        if not movers:
+            return np.inf
+        ts = np.linspace(t0, t1, max(2, int(np.ceil((t1 - t0) / 0.025)) + 1))
+        mine = self.start_xy + a + np.outer((ts - t0) / max(t1 - t0, 1e-9), b - a)
+        margin = np.inf
+        for other in movers:
+            theirs = other.start_xy + other.displacement_many(ts)
+            d = float(np.min(np.linalg.norm(mine - theirs, axis=1)))
+            margin = min(margin, d - self.radius_m - other.radius_m - float(self.cfg["obstacle_margin_m"]))
+        return margin
+
+    def displacement_many(self, ts: np.ndarray) -> np.ndarray:
+        """Displacements (n, 2) at the times `ts` (trajectory "random" only)."""
+        idx = np.maximum(np.searchsorted(self._leg_starts, ts, side="right") - 1, 0)
+        t0 = self._leg_starts[idx]
+        p0 = np.stack([self._legs[i][1] for i in idx])
+        v = np.stack([self._legs[i][2] for i in idx])
+        return p0 + v * (ts - t0)[:, None]
 
     def displacement(self, elapsed_s: float) -> tuple[np.ndarray, np.ndarray]:
         """(xy displacement from the start spot, xy velocity) `elapsed_s` after the clock
@@ -575,15 +614,33 @@ class MovingTargetMixin:
             attempts=self._MOVING_TARGET_ATTEMPTS,
         )
         segments: list[tuple[np.ndarray, np.ndarray, float]] = []
+        random_all = movers[0].trajectory == "random" and bool(self.moving_secondaries)
+        if random_all:
+            # moving_all_random*: every mover walks at random, so a mover's start spot is no
+            # obstacle for the whole episode; instead each walk keeps clear of the earlier walks
+            # moment by moment (carrier.reset `movers`). Other obstacles stay.
+            spots = [self._moving_target_start_xy()] if self.moving_target is not None else []
+            for _, ref, kind in self._moving_secondaries:
+                body = ref.root_body if kind == "object" else ref
+                spots.append(np.array(self.sim.data.body_xpos[self.sim.model.body_name2id(body)][:2]))
+
+            def static_only(obstacles: Any) -> list:
+                return [
+                    o for o in obstacles
+                    if len(o) == 3 or min(np.linalg.norm(np.asarray(o[0], dtype=np.float64)[:2] - s) for s in spots) > 0.005
+                ]
+        drawn: list[MovingTargetCarrier] = []
         if self.moving_target is not None:
+            obstacles = self._moving_target_obstacles()
             self.moving_target.reset(
                 self.sim,
                 self.rng,
                 start_xy=self._moving_target_start_xy(),
-                obstacles=self._moving_target_obstacles(),
+                obstacles=static_only(obstacles) if random_all else obstacles,
                 **table,
             )
             segments.append((*self.moving_target.segment, self.moving_target.radius_m))
+            drawn.append(self.moving_target)
         for carrier, ref, kind in getattr(self, "_moving_secondaries", []):
             if kind == "object":
                 body_id = self.sim.model.body_name2id(ref.root_body)
@@ -593,10 +650,15 @@ class MovingTargetMixin:
                 key = ref
             start_xy = np.array(self.sim.data.body_xpos[body_id][:2])
             obstacles = list(self._moving_secondary_obstacles(key))
-            # Earlier movers' paths; the radius is the sum of both footprints.
-            obstacles += [(a, b, r + carrier.radius_m) for a, b, r in segments]
-            carrier.reset(self.sim, self.rng, start_xy=start_xy, obstacles=obstacles, **table)
+            if random_all:
+                carrier.reset(self.sim, self.rng, start_xy=start_xy, obstacles=static_only(obstacles),
+                              movers=list(drawn), **table)
+            else:
+                # Earlier movers' paths; the radius is the sum of both footprints.
+                obstacles += [(a, b, r + carrier.radius_m) for a, b, r in segments]
+                carrier.reset(self.sim, self.rng, start_xy=start_xy, obstacles=obstacles, **table)
             segments.append((*carrier.segment, carrier.radius_m))
+            drawn.append(carrier)
         self.sim.forward()
 
     def _pre_action(self, action, policy_step: bool = False) -> None:
