@@ -29,6 +29,16 @@ the sim clock (`sim.data.time`), so motion only happens while the simulation ste
 perception calls and LLM turns, which do not step the simulation, do not move the object. A
 latency model (charging perception calls sim steps) is deliberately not part of this preset.
 
+Trajectory (`trajectory: "random"`, presets `moving_target_random` / `moving_target_random_fast`):
+a random walk instead of a straight line. The path is a chain of straight legs at constant
+speed; each leg lasts U(`turn_min_s`, `turn_max_s`) seconds of sim time (capped so a leg is no longer
+than `amplitude_m`: 0.5-1.0 s at 10 cm/s) and takes a fresh random
+heading, accepted only if the leg ends within `amplitude_m` of the start spot and keeps the same
+table-edge / obstacle clearance as the linear sweep (otherwise the best of 32 headings is kept,
+so near a peg the object can stray a few cm further). The whole path (`horizon_s` of legs) is
+drawn at reset from the same seeded rng, so a seeded trial meets the same path every time. The
+object cannot be predicted from its recent motion; it has to be tracked.
+
 Presets layer onto any task preset ("moving_target_slow+lighting_dim"). Speeds follow
 LIBERO-Dynamic's two lower tiers; its 0.09 m/s tier is left out for now.
 
@@ -65,12 +75,19 @@ MOVING_TARGET_PRESETS: dict[str, dict[str, Any]] = {
     # distractors). Same speed for all.
     "moving_all_slow": {MOVING_TARGET_KEY: {"speed_mps": 0.03, "move_all": True}},
     "moving_all_fast": {MOVING_TARGET_KEY: {"speed_mps": 0.06, "move_all": True}},
+    # Random walk (see the module docstring): a new random heading every 0.5-1.5 s.
+    "moving_target_random": {MOVING_TARGET_KEY: {"speed_mps": 0.06, "trajectory": "random"}},
+    "moving_target_random_fast": {MOVING_TARGET_KEY: {"speed_mps": 0.10, "trajectory": "random"}},
 }
 
 MOVING_TARGET_DEFAULTS: dict[str, Any] = {
     "speed_mps": 0.03,
     "amplitude_m": 0.10,
     "trajectory": "linear",
+    # trajectory "random": leg duration range and how much path to draw at reset (s of sim time).
+    "turn_min_s": 0.5,
+    "turn_max_s": 1.5,
+    "horizon_s": 300.0,
     # Half extents of the slab (x, y). 0.30 m covers a +-10 cm path anywhere in every task's
     # sampling region with margin on a 0.8 m table.
     "carrier_half_size_m": 0.30,
@@ -117,6 +134,62 @@ def moving_target_sentence(subject: str, cm_per_s: int, *, extra: str = "") -> s
         " the grasp at where it will be when the gripper arrives, not at where it was seen."
     )
     return text + (" " + extra if extra else "")
+
+
+def moving_target_random_sentence(subject: str, cm_per_s: int, *, extra: str = "") -> str:
+    """Prompt text for the moving_target_random* presets (random-walk trajectory). The turn
+    interval follows random_walk_legs: 0.5-1.5 s, capped at amplitude / speed (10 cm / speed)."""
+    longest = min(1.5, 10.0 / cm_per_s)
+    every = f"0.5 to {longest:g} second" + ("" if longest == 1 else "s")
+    text = (
+        f" {subject} is moving unpredictably: it slides across the table at roughly {cm_per_s} cm"
+        f" per second and turns to a new random direction every {every}, staying within"
+        " about 10 cm of where it started, and it keeps moving while the robot acts. Robot motions"
+        " (any goto / move call, opening or closing a gripper) take simulated time (up to a few"
+        " seconds each) during which it keeps moving; perception calls (sample_grasp_pose,"
+        " get_object_pose, get_observation) take no simulated time, so two perceptions with no"
+        " motion in between see the same position. Its future path cannot be predicted from its"
+        " past motion: perceive it again right before grasping."
+    )
+    return text + (" " + extra if extra else "")
+
+
+def random_walk_legs(
+    rng: np.random.Generator,
+    *,
+    speed: float,
+    radius: float,
+    turn_s: tuple[float, float],
+    horizon_s: float,
+    clearance: Any,
+    tries: int = 32,
+) -> list[tuple[float, np.ndarray, np.ndarray]]:
+    """Legs (start time s, start displacement xy, velocity xy) of a random walk from the origin.
+    Each leg lasts U(*turn_s) s, capped at radius / speed, at `speed` along a random heading; a heading is accepted if the
+    leg ends within `radius` of the origin and `clearance(a, b)` (margin of the displacement
+    segment a-b to the table edge and obstacles; negative = violated) is non-negative,
+    otherwise the best of `tries` headings is kept."""
+    legs: list[tuple[float, np.ndarray, np.ndarray]] = []
+    t, p = 0.0, np.zeros(2)
+    while t < horizon_s:
+        # A leg no longer than `radius`, so from any point inside the disc some heading (towards
+        # the centre) ends inside it: at 0.10 m/s the 1.5 s cap becomes 1.0 s.
+        duration = min(float(rng.uniform(*turn_s)), radius / speed)
+        best: tuple[float, np.ndarray] | None = None
+        for _ in range(tries):
+            angle = float(rng.uniform(0.0, 2.0 * np.pi))
+            v = speed * np.array([np.cos(angle), np.sin(angle)])
+            q = p + v * duration
+            margin = min(radius - float(np.linalg.norm(q)), float(clearance(p, q)))
+            if best is None or margin > best[0]:
+                best = (margin, v)
+            if margin >= 0.0:
+                break
+        assert best is not None
+        legs.append((t, p.copy(), best[1]))
+        p = p + best[1] * duration
+        t += duration
+    return legs
 
 
 def _triangle(u: float, amplitude: float) -> tuple[float, float]:
@@ -181,11 +254,14 @@ class MovingTargetCarrier:
         self.segment: tuple[np.ndarray, np.ndarray] | None = None
         self.speed = float(cfg["speed_mps"])
         self.amplitude = float(cfg["amplitude_m"])
-        if cfg.get("trajectory", "linear") != "linear":
+        self.trajectory = cfg.get("trajectory", "linear")
+        if self.trajectory not in ("linear", "random"):
             raise ValueError(f"unsupported moving_target trajectory {cfg.get('trajectory')!r}")
         self.direction = np.array([1.0, 0.0])
         self.phase0 = 0.0
         self.start_xy = np.zeros(2)
+        self._legs: list[tuple[float, np.ndarray, np.ndarray]] = []
+        self._leg_starts = np.zeros(0)
         self._t0: float | None = None
         self._qpos_addr: tuple[int, int] | None = None
         self._qvel_addr: tuple[int, int] | None = None
@@ -303,6 +379,16 @@ class MovingTargetCarrier:
         assert best is not None
         self.clearance_m, self.direction, self.phase0 = best
         self.segment = self.swept_segment(self.start_xy, self.direction, self.phase0)
+        if self.trajectory == "random":
+            self._legs = random_walk_legs(
+                rng,
+                speed=self.speed,
+                radius=self.amplitude,
+                turn_s=(float(self.cfg["turn_min_s"]), float(self.cfg["turn_max_s"])),
+                horizon_s=float(self.cfg["horizon_s"]),
+                clearance=lambda a, b: self._clearance(self.start_xy + a, self.start_xy + b, obstacles),
+            )
+            self._leg_starts = np.array([leg[0] for leg in self._legs])
         self._t0 = None
         assert self._qpos_addr is not None and self._qvel_addr is not None
         for addr in self._qpos_addr:
@@ -313,6 +399,10 @@ class MovingTargetCarrier:
     def displacement(self, elapsed_s: float) -> tuple[np.ndarray, np.ndarray]:
         """(xy displacement from the start spot, xy velocity) `elapsed_s` after the clock
         started."""
+        if self.trajectory == "random":
+            i = max(0, int(np.searchsorted(self._leg_starts, elapsed_s, side="right")) - 1)
+            t0, p0, v = self._legs[i]
+            return p0 + v * (elapsed_s - t0), v.copy()
         start, _ = _triangle(self.phase0, self.amplitude)
         along, sign = _triangle(self.phase0 + self.speed * elapsed_s, self.amplitude)
         return (along - start) * self.direction, sign * self.speed * self.direction
@@ -335,6 +425,7 @@ class MovingTargetCarrier:
         offset, velocity = self.displacement(self.elapsed(sim))
         return {
             "speed_mps": self.speed,
+            "trajectory": self.trajectory,
             "amplitude_m": self.amplitude,
             "direction_xy": self.direction.tolist(),
             "start_xy": self.start_xy.tolist(),
